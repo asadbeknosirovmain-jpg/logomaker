@@ -1,0 +1,13 @@
+node_modules
+.node
+.git-portable
+.next
+out
+.env
+.env.local
+*.db
+*.db-journal
+storage/
+next-env.d.ts
+*.tsbuildinfo
+npm-debug.log*

@@ -1,0 +1,94 @@
+// LogoMaker database schema (SQLite for MVP — switch provider to "postgresql" for production)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id             String              @id @default(cuid())
+  telegramId     String?             @unique
+  webSessionId   String?             @unique
+  name           String?
+  username       String?
+  email          String?
+  language       String              @default("uz")
+  linkCode       String?             @unique
+  linkCodeExpiry DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  logos          Logo[]
+  generations    GenerationHistory[]
+
+  @@map("users")
+}
+
+model LogoTemplate {
+  id          String   @id
+  name        String
+  layout      String
+  iconMode    String
+  styles      String
+  description String
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  logos       Logo[]
+
+  @@map("logo_templates")
+}
+
+model GenerationHistory {
+  id             String   @id @default(cuid())
+  userId         String
+  source         String
+  brandName      String
+  description    String?
+  industry       String
+  style          String
+  palette        String
+  primaryColor   String
+  secondaryColor String
+  iconPreference String
+  typography     String
+  seed           Int
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  logos          Logo[]
+
+  @@index([userId, createdAt])
+  @@map("generation_history")
+}
+
+model Logo {
+  id             String             @id @default(cuid())
+  userId         String
+  generationId   String?
+  templateId     String
+  brandName      String
+  description    String?
+  industry       String
+  style          String
+  palette        String
+  primaryColor   String
+  secondaryColor String
+  /// JSON: render parameters (input + variant) so the logo can be re-rendered (e.g. editable-text SVG)
+  params         String
+  /// Generated SVG markup (text converted to vector paths)
+  svgData        String
+  width          Int
+  height         Int
+  pngPath        String?
+  isFavorite     Boolean            @default(false)
+  createdAt      DateTime           @default(now())
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  generation     GenerationHistory? @relation(fields: [generationId], references: [id], onDelete: SetNull)
+  template       LogoTemplate       @relation(fields: [templateId], references: [id])
+
+  @@index([userId, createdAt])
+  @@map("logos")
+}
