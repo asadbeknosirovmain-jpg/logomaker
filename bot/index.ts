@@ -17,7 +17,27 @@ import {
   type PaletteId,
   type StyleId,
 } from '../src/lib/engine/options';
-import { sanitizeFilename } from '../src/lib/export';
+import { renderSvgToSquarePng, sanitizeFilename } from '../src/lib/export';
+import {
+  findUserByAnyId,
+  formatDateUz,
+  grantPremium,
+  isAdmin,
+  isPremiumActive,
+  PREMIUM_DAYS,
+  PREMIUM_PAYLOAD_PREFIX,
+  PREMIUM_PRICE_STARS,
+  recordStarsPayment,
+  revokePremium,
+} from '../src/lib/premium';
+import type { StickerBorder, StickerFormat } from '../src/lib/sticker';
+import {
+  externalStickerDeepLink,
+  getLogoStickerAsset,
+  parseBorder,
+  pushStickerToWebhook,
+} from '../src/lib/sticker-bridge';
+import { addToUserPack, PACK_LIMITS, StickerPackError, type PackKind } from '../src/lib/telegram-stickers';
 import {
   checkRateLimit,
   claimLinkCodeForTelegram,
@@ -43,7 +63,16 @@ if (!BOT_TOKEN || BOT_TOKEN.includes('AAExampleTokenReplaceMe')) {
   process.exit(1);
 }
 
-type WizardStep = 'idle' | 'await_brand' | 'await_desc' | 'await_custom_colors' | 'await_link_code';
+type WizardStep =
+  | 'idle'
+  | 'await_brand'
+  | 'await_desc'
+  | 'await_custom_colors'
+  | 'await_link_code'
+  | 'await_anim_sticker';
+
+/** Bot username (paket nomi `_by_<bot>` uchun). start() da getMe orqali aniqlanadi. */
+let BOT_USERNAME = (process.env.BOT_USERNAME || 'Logotipyasashbot').replace(/^@/, '');
 
 interface DraftSession {
   step: WizardStep;
@@ -93,6 +122,7 @@ function mainMenuKeyboard() {
     .text('📁 Mening logotiplarim', 'my:page:0')
     .text('🔗 Veb-saytga ulash', 'menu:link')
     .row()
+    .text('💎 Premium', 'prem:info')
     .text("ℹ️ Ma'lumot va yordam", 'menu:help');
 
   if (IS_HTTPS_WEB) {
@@ -153,6 +183,8 @@ function logoActionKeyboard(logoId: string, isFavorite: boolean) {
     .text('✒️ SVG formatga o‘girish', `dl:svg:${logoId}`)
     .text('💎 HD PNG (2048px)', `dl:png:${logoId}:2048`)
     .row()
+    .text('🎟 Stiker / 😀 Emoji yasash', `stk:m:${logoId}`)
+    .row()
     .text(isFavorite ? '❤️ Sevimlilarda' : '🤍 Sevimlilarga saqlash', `fav:${logoId}`);
 
   if (IS_HTTPS_WEB) {
@@ -166,22 +198,16 @@ function logoActionKeyboard(logoId: string, isFavorite: boolean) {
  * So for the visual chat card preview we composite the transparent PNG onto a clean soft card,
  * while "📥 PNG yuklab olish" sends the untouched 100% transparent RGBA PNG as a file document!
  */
-async function buildChatPreviewPhoto(transparentPng: Buffer): Promise<Buffer> {
-  const resized = await sharp(transparentPng)
-    .resize({ width: 760, height: 760, fit: 'inside' })
-    .png()
-    .toBuffer();
-
+async function buildChatPreviewPhoto(svgMarkup: string): Promise<Buffer> {
+  // Telegram fotosuratlarni 1280px gacha qabul qiladi — to‘g‘ridan-to‘g‘ri vektordan 1280px render
+  // qilamiz (oldin 1024px PNG qayta o‘lchanardi va xira chiqardi).
+  const size = 1280;
+  const logo = await renderSvgToSquarePng(svgMarkup, { size, margin: 0.09 });
   return sharp({
-    create: {
-      width: 900,
-      height: 900,
-      channels: 4,
-      background: { r: 248, g: 250, b: 252, alpha: 1 },
-    },
+    create: { width: size, height: size, channels: 4, background: { r: 248, g: 250, b: 252, alpha: 1 } },
   })
-    .composite([{ input: resized, gravity: 'center' }])
-    .png()
+    .composite([{ input: logo }])
+    .png({ compressionLevel: 9 })
     .toBuffer();
 }
 
@@ -265,10 +291,7 @@ async function runTelegramGeneration(ctx: Context, draft: DraftSession) {
 
     for (let i = 0; i < logos.length; i++) {
       const logo = logos[i];
-      const pngResult = await getOrRenderLogoPng(logo.id, 1024);
-      if (!pngResult) continue;
-
-      const previewBuf = await buildChatPreviewPhoto(pngResult.buffer);
+      const previewBuf = await buildChatPreviewPhoto(logo.svgData);
       const caption =
         `✨ <b>Variant #${i + 1} — ${escapeHtml(logo.brandName)}</b>\n` +
         `📐 Shablon: <i>${escapeHtml(logo.template.name)}</i>\n` +
@@ -351,6 +374,346 @@ bot.command('link', async (ctx) => {
       { reply_markup: mainMenuKeyboard() },
     );
   }
+});
+
+// ───────────────────────────── PREMIUM ─────────────────────────────
+function premiumStatusText(user: { isPremium: boolean; premiumUntil: Date | null }) {
+  if (!isPremiumActive(user)) return '🔓 Holat: <b>Bepul</b> tarif';
+  return user.premiumUntil
+    ? `💎 Holat: <b>Premium</b> — <b>${formatDateUz(user.premiumUntil)}</b> gacha faol`
+    : '💎 Holat: <b>Premium</b> (muddatsiz)';
+}
+
+async function showPremiumInfo(ctx: Context) {
+  const user = await ensureDbUser(ctx);
+  const text =
+    `💎 <b>LogoMaker Premium</b>\n\n` +
+    `${premiumStatusText(user)}\n\n` +
+    `<b>Bepul:</b>\n` +
+    `• ✨ Cheksiz logotip yaratish\n` +
+    `• 📥 Shaffof PNG (1024/2048 px) va ✒️ vektorli SVG\n` +
+    `• 🎟 Bitta stiker fayli (.webp, 512×512)\n\n` +
+    `<b>Premium imkoniyatlari:</b>\n` +
+    `• 📦 Shaxsiy <b>Telegram Sticker Pack</b> — logotiplaringiz avtomatik paketga qo‘shiladi\n` +
+    `• 😀 <b>Custom Emoji</b> paketi (100×100) — Telegram Premium foydalanuvchilari uchun\n` +
+    `• ⚪ Oq va 💠 neon kontur (sticker border)\n` +
+    `• 🎞 Animatsiyali stikerlar (.webm / .tgs) ni paketga qo‘shish\n\n` +
+    `💰 Narxi: <b>${PREMIUM_PRICE_STARS} ⭐ Telegram Stars</b> — ${PREMIUM_DAYS} kun`;
+  const kb = new InlineKeyboard()
+    .text(`⭐ ${PREMIUM_PRICE_STARS} Stars evaziga sotib olish`, 'prem:buy')
+    .row()
+    .text('🏠 Asosiy menyu', 'menu:home');
+  await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb });
+}
+
+async function sendPremiumInvoice(ctx: Context) {
+  const user = await ensureDbUser(ctx);
+  await ctx.replyWithInvoice(
+    'LogoMaker Premium',
+    `${PREMIUM_DAYS} kunlik Premium: shaxsiy Sticker Pack, Custom Emoji, neon kontur va animatsiyali stikerlar.`,
+    `${PREMIUM_PAYLOAD_PREFIX}${user.id}:${PREMIUM_DAYS}`,
+    'XTR',
+    [{ label: `Premium (${PREMIUM_DAYS} kun)`, amount: PREMIUM_PRICE_STARS }],
+  );
+}
+
+/** Premium bo‘lmasa — ogohlantirib, Premium bo‘limiga yo‘naltiradi. */
+async function requirePremium(ctx: Context): Promise<boolean> {
+  const user = await ensureDbUser(ctx);
+  if (isPremiumActive(user)) return true;
+  await ctx.reply(
+    `🔒 <b>Bu funksiya faqat Premium foydalanuvchilar uchun.</b>\n\n` +
+      `Sticker Pack va Custom Emoji yaratish uchun Premiumga o‘ting — atigi <b>${PREMIUM_PRICE_STARS} ⭐</b>.`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: new InlineKeyboard()
+        .text(`⭐ Premium olish (${PREMIUM_PRICE_STARS} Stars)`, 'prem:buy')
+        .row()
+        .text('💎 Premium haqida', 'prem:info'),
+    },
+  );
+  return false;
+}
+
+bot.command('premium', async (ctx) => {
+  await showPremiumInfo(ctx);
+});
+
+bot.command('give_premium', async (ctx) => {
+  if (!isAdmin(ctx.from?.id)) {
+    await ctx.reply('⛔ Bu buyruq faqat administratorlar uchun.');
+    return;
+  }
+  const [target, daysRaw] = (ctx.match || '').trim().split(/\s+/);
+  const days = Number(daysRaw);
+  if (!target || !Number.isFinite(days) || days <= 0 || days > 3650) {
+    await ctx.reply('ℹ️ Foydalanish: <code>/give_premium &lt;telegram_id&gt; &lt;kunlar&gt;</code>\nMasalan: <code>/give_premium 123456789 30</code>', {
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+  const user = await findUserByAnyId(target);
+  if (!user) {
+    await ctx.reply('❌ Foydalanuvchi topilmadi. U avval botga /start yuborgan bo‘lishi kerak.');
+    return;
+  }
+  const updated = await grantPremium(user.id, Math.round(days));
+  await ctx.reply(
+    `✅ <b>${escapeHtml(updated.name || target)}</b> ga ${Math.round(days)} kunlik Premium berildi.\n` +
+      `📅 Amal qilish muddati: <b>${formatDateUz(updated.premiumUntil!)}</b>`,
+    { parse_mode: 'HTML' },
+  );
+  if (updated.telegramId) {
+    try {
+      await ctx.api.sendMessage(
+        Number(updated.telegramId),
+        `🎉 <b>Tabriklaymiz!</b> Sizga <b>${Math.round(days)} kunlik LogoMaker Premium</b> taqdim etildi.\n` +
+          `Endi logotiplaringizdan shaxsiy Sticker Pack va Custom Emoji yasashingiz mumkin!`,
+        { parse_mode: 'HTML' },
+      );
+    } catch {
+      /* foydalanuvchi botni bloklagan bo‘lishi mumkin */
+    }
+  }
+});
+
+bot.command('revoke_premium', async (ctx) => {
+  if (!isAdmin(ctx.from?.id)) {
+    await ctx.reply('⛔ Bu buyruq faqat administratorlar uchun.');
+    return;
+  }
+  const target = (ctx.match || '').trim();
+  const user = target ? await findUserByAnyId(target) : null;
+  if (!user) {
+    await ctx.reply('ℹ️ Foydalanish: <code>/revoke_premium &lt;telegram_id&gt;</code>', { parse_mode: 'HTML' });
+    return;
+  }
+  await revokePremium(user.id);
+  await ctx.reply(`✅ ${escapeHtml(user.name || target)} uchun Premium bekor qilindi.`, { parse_mode: 'HTML' });
+});
+
+bot.on('pre_checkout_query', async (ctx) => {
+  const q = ctx.preCheckoutQuery;
+  const ok = q.currency === 'XTR' && q.invoice_payload.startsWith(PREMIUM_PAYLOAD_PREFIX) && q.total_amount === PREMIUM_PRICE_STARS;
+  await ctx.answerPreCheckoutQuery(ok, ok ? undefined : { error_message: 'To‘lov ma’lumotlari eskirgan. Iltimos, /premium orqali qayta urinib ko‘ring.' });
+});
+
+bot.on('message:successful_payment', async (ctx) => {
+  const pay = ctx.message.successful_payment;
+  const user = await ensureDbUser(ctx);
+  const days = Number(pay.invoice_payload.split(':')[2]) || PREMIUM_DAYS;
+  const updated = await recordStarsPayment({
+    userId: user.id,
+    telegramPaymentChargeId: pay.telegram_payment_charge_id,
+    currency: pay.currency,
+    amount: pay.total_amount,
+    payload: pay.invoice_payload,
+    days,
+  });
+  await ctx.reply(
+    `🎉 <b>To‘lov qabul qilindi! Rahmat!</b>\n\n` +
+      `💎 Premium <b>${updated.premiumUntil ? formatDateUz(updated.premiumUntil) : '—'}</b> gacha faollashtirildi.\n` +
+      `Endi istalgan logotip ostidagi <b>“🎟 Stiker / 😀 Emoji yasash”</b> tugmasini bosing.`,
+    { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() },
+  );
+});
+
+// ───────────────────────────── STICKER & CUSTOM EMOJI ─────────────────────────────
+const lastStickerLogo = new Map<number, string>();
+
+function stickerMenuKeyboard(logoId: string) {
+  const kb = new InlineKeyboard()
+    .text('🖼 Kontursiz', `stk:f:${logoId}:n`)
+    .text('⚪ Oq kontur', `stk:f:${logoId}:w`)
+    .text('💠 Neon 💎', `stk:f:${logoId}:g`)
+    .row()
+    .text('📦 Paketimga qo‘shish (oq) 💎', `stk:p:${logoId}:w`)
+    .row()
+    .text('📦 Paketimga qo‘shish (neon) 💎', `stk:p:${logoId}:g`)
+    .row()
+    .text('😀 Custom Emoji yasash 💎', `stk:e:${logoId}`)
+    .row()
+    .text('🎞 Animatsiyali stiker (.webm/.tgs) 💎', `stk:a:${logoId}`)
+    .row();
+  const deepLink = externalStickerDeepLink(logoId);
+  if (deepLink) kb.url('🤝 Sticker botda ochish', deepLink).row();
+  if (process.env.STICKER_WEBHOOK_URL) kb.text('🔗 Tashqi servisga yuborish', `stk:x:${logoId}`).row();
+  kb.text('🏠 Asosiy menyu', 'menu:home');
+  return kb;
+}
+
+function borderLabel(b: StickerBorder) {
+  return b === 'white' ? 'oq kontur' : b === 'neon' ? 'neon kontur' : 'kontursiz';
+}
+
+async function addAssetToPack(ctx: Context, kind: PackKind, file: Buffer, fileName: string, format: StickerFormat) {
+  const user = await ensureDbUser(ctx);
+  try {
+    const res = await addToUserPack({
+      api: ctx.api,
+      botUsername: BOT_USERNAME,
+      user,
+      kind,
+      file,
+      fileName,
+      format,
+      emoji: kind === 'emoji' ? '⭐' : '🎨',
+    });
+    const what = kind === 'emoji' ? 'Custom Emoji paketingizga' : 'Stiker paketingizga';
+    const kb = new InlineKeyboard().url(kind === 'emoji' ? '😀 Emoji paketni ochish' : '📦 Paketni ochish', res.url);
+    await ctx.reply(
+      `✅ Logotip ${what} qo‘shildi!${res.created ? '\n🆕 Yangi paket yaratildi.' : ''}\n\n` +
+        `📛 Paket: <code>${res.name}</code>` +
+        (kind === 'emoji' ? `\n\nℹ️ <i>Custom Emoji’lardan xabarlarda foydalanish uchun Telegram Premium kerak.</i>` : ''),
+      { parse_mode: 'HTML', reply_markup: kb },
+    );
+  } catch (err) {
+    const e = err instanceof StickerPackError ? err : new StickerPackError('UNKNOWN', String(err));
+    console.error('[Sticker pack error]', e.code, e.message);
+    const msg =
+      e.code === 'PACK_FULL'
+        ? `📦 Paketingiz to‘lgan (maksimum ${PACK_LIMITS[kind]} ta). Eski stikerlarni @Stickers boti orqali o‘chirib, qayta urinib ko‘ring.`
+        : e.code === 'NOT_STARTED'
+          ? '⚠️ Stiker yuklash uchun bot bilan shaxsiy chatda /start bosilgan bo‘lishi kerak.'
+          : e.code === 'EMOJI_NOT_ALLOWED'
+            ? '⚠️ Telegram hozircha bu bot uchun Custom Emoji paket yaratishga ruxsat bermadi. Keyinroq urinib ko‘ring yoki adminga murojaat qiling.'
+            : '❌ Stikerni paketga qo‘shib bo‘lmadi. Birozdan so‘ng qayta urinib ko‘ring.';
+    await ctx.reply(msg);
+  }
+}
+
+bot.callbackQuery(/^prem:(info|buy)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  if (ctx.match[1] === 'buy') await sendPremiumInvoice(ctx);
+  else await showPremiumInfo(ctx);
+});
+
+bot.callbackQuery(/^stk:m:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const logoId = ctx.match[1];
+  const user = await ensureDbUser(ctx);
+  await ctx.reply(
+    `🎟 <b>Stiker va Custom Emoji</b>\n\n` +
+      `• <b>Stiker fayli</b> — 512×512 px, shaffof fonli .webp (bepul)\n` +
+      `• <b>📦 Paketga qo‘shish</b> — shaxsiy stiker paketingizga avtomatik qo‘shiladi 💎\n` +
+      `• <b>😀 Custom Emoji</b> — 100×100 px emoji paket 💎\n\n` +
+      `${premiumStatusText(user)}\n\nKontur turini tanlang 👇`,
+    { parse_mode: 'HTML', reply_markup: stickerMenuKeyboard(logoId) },
+  );
+});
+
+// Stiker faylini yuborish (bepul)
+bot.callbackQuery(/^stk:f:(.+):([nwg])$/, async (ctx) => {
+  const [, logoId, b] = ctx.match;
+  const border = parseBorder(b);
+  if (border === 'neon') {
+    await ctx.answerCallbackQuery();
+    if (!(await requirePremium(ctx))) return;
+  } else {
+    await ctx.answerCallbackQuery('Stiker tayyorlanmoqda...');
+  }
+  const asset = await getLogoStickerAsset(logoId, 'sticker', border);
+  if (!asset) {
+    await ctx.reply('❌ Logotip topilmadi.');
+    return;
+  }
+  const base = sanitizeFilename(asset.logo.brandName);
+  await ctx.replyWithDocument(new InputFile(asset.buffer, `${base}-sticker-512.webp`), {
+    caption:
+      `🎟 <b>${escapeHtml(asset.logo.brandName)}</b> — stiker (${borderLabel(border)})\n` +
+      `📐 512×512 px · shaffof fon · ${(asset.buffer.length / 1024).toFixed(1)} KB`,
+    parse_mode: 'HTML',
+  });
+});
+
+// Shaxsiy stiker paketiga qo‘shish (Premium)
+bot.callbackQuery(/^stk:p:(.+):([nwg])$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  if (!(await requirePremium(ctx))) return;
+  const [, logoId, b] = ctx.match;
+  const asset = await getLogoStickerAsset(logoId, 'sticker', parseBorder(b));
+  if (!asset) {
+    await ctx.reply('❌ Logotip topilmadi.');
+    return;
+  }
+  await addAssetToPack(ctx, 'sticker', asset.buffer, 'sticker.webp', 'static');
+});
+
+// Custom Emoji (Premium)
+bot.callbackQuery(/^stk:e:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  if (!(await requirePremium(ctx))) return;
+  const asset = await getLogoStickerAsset(ctx.match[1], 'emoji');
+  if (!asset) {
+    await ctx.reply('❌ Logotip topilmadi.');
+    return;
+  }
+  const base = sanitizeFilename(asset.logo.brandName);
+  await ctx.replyWithDocument(new InputFile(asset.buffer, `${base}-emoji-100.webp`), {
+    caption: `😀 <b>${escapeHtml(asset.logo.brandName)}</b> — Custom Emoji (100×100 px, .webp)`,
+    parse_mode: 'HTML',
+  });
+  await addAssetToPack(ctx, 'emoji', asset.buffer, 'emoji.webp', 'static');
+});
+
+// Animatsiyali stiker (.webm / .tgs) qabul qilish (Premium)
+bot.callbackQuery(/^stk:a:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  if (!(await requirePremium(ctx))) return;
+  const s = getSession(ctx.from.id);
+  s.step = 'await_anim_sticker';
+  lastStickerLogo.set(ctx.from.id, ctx.match[1]);
+  await ctx.reply(
+    `🎞 <b>Animatsiyali stiker yuboring</b>\n\n` +
+      `Fayl talablari (Telegram qoidalari):\n` +
+      `• <b>.webm</b> (VP9, 512 px, ≤ 3 soniya, ≤ 256 KB)\n` +
+      `• <b>.tgs</b> (Lottie, 512×512, ≤ 64 KB)\n\n` +
+      `Faylni <b>hujjat (document)</b> sifatida yuboring — u stiker paketingizga qo‘shiladi.`,
+    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', 'menu:home') },
+  );
+});
+
+// Tashqi webhookga yuborish
+bot.callbackQuery(/^stk:x:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Yuborilmoqda...');
+  try {
+    const res = await pushStickerToWebhook({ logoId: ctx.match[1], telegramUserId: String(ctx.from.id), border: 'white' });
+    await ctx.reply(res.sent ? '✅ Stiker tashqi servisga muvaffaqiyatli yuborildi.' : `⚠️ Tashqi servis javob bermadi (status: ${res.status ?? '—'}).`);
+  } catch (err) {
+    console.error('[Sticker webhook error]', err);
+    await ctx.reply('❌ Tashqi servisga ulanib bo‘lmadi.');
+  }
+});
+
+bot.on('message:document', async (ctx, next) => {
+  const s = getSession(ctx.from.id);
+  if (s.step !== 'await_anim_sticker') return next();
+  const doc = ctx.message.document;
+  const name = (doc.file_name || '').toLowerCase();
+  const format: StickerFormat | null = name.endsWith('.webm') || doc.mime_type === 'video/webm'
+    ? 'video'
+    : name.endsWith('.tgs') || doc.mime_type === 'application/x-tgsticker'
+      ? 'animated'
+      : null;
+  if (!format) {
+    await ctx.reply('⚠️ Faqat .webm yoki .tgs fayl qabul qilinadi.');
+    return;
+  }
+  const limit = format === 'video' ? 256 * 1024 : 64 * 1024;
+  if ((doc.file_size ?? 0) > limit) {
+    await ctx.reply(`⚠️ Fayl juda katta. Maksimum: ${limit / 1024} KB.`);
+    return;
+  }
+  s.step = 'idle';
+  if (!(await requirePremium(ctx))) return;
+  const file = await ctx.getFile();
+  const res = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`);
+  if (!res.ok) {
+    await ctx.reply('❌ Faylni yuklab bo‘lmadi.');
+    return;
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  await addAssetToPack(ctx, 'sticker', buf, format === 'video' ? 'sticker.webm' : 'sticker.tgs', format);
 });
 
 // ───────────────────────────── MY LOGOS HELPER ─────────────────────────────
@@ -439,7 +802,8 @@ bot.on('callback_query:data', async (ctx) => {
       `4️⃣ Bot sizga <b>4 xil original logotip</b> taqdim etadi.\n` +
       `5️⃣ Har bir logotip ostida:\n` +
       `   • <b>📥 PNG yuklab olish</b> — orqa foni 100% shaffof (transparent), yuqori sifatli (1024×1024 yoki 2048×2048) PNG fayl yuboradi.\n` +
-      `   • <b>✒️ SVG formatga o‘girish</b> — istalgan o‘lchamda sifatini yo‘qotmaydigan haqiqiy vektorli <code>.svg</code> fayl yuboradi.\n\n` +
+      `   • <b>✒️ SVG formatga o‘girish</b> — istalgan o‘lchamda sifatini yo‘qotmaydigan haqiqiy vektorli <code>.svg</code> fayl yuboradi.\n` +
+      `   • <b>🎟 Stiker / 😀 Emoji</b> — 512×512 .webp stiker (bepul), shaxsiy Sticker Pack va Custom Emoji (💎 Premium, /premium).\n\n` +
       `🌐 Veb-platforma manzili: ${WEB_URL}`;
     const kb = new InlineKeyboard()
       .text('✨ Logotip yaratish', 'menu:create')
@@ -612,9 +976,7 @@ bot.on('callback_query:data', async (ctx) => {
       await ctx.reply('❌ Logotip topilmadi.');
       return;
     }
-    const pngResult = await getOrRenderLogoPng(logo.id, 1024);
-    if (!pngResult) return;
-    const preview = await buildChatPreviewPhoto(pngResult.buffer);
+    const preview = await buildChatPreviewPhoto(logo.svgData);
     await ctx.replyWithPhoto(new InputFile(preview, 'preview.png'), {
       caption:
         `🎨 <b>${escapeHtml(logo.brandName)}</b>\n` +
@@ -812,12 +1174,14 @@ async function start() {
     { command: 'start', description: 'Asosiy menyu va logotip yaratish' },
     { command: 'mylogos', description: 'Mening saqlangan logotiplarim' },
     { command: 'link', description: 'Veb-sayt hisobini ulash (/link KOD)' },
+    { command: 'premium', description: '💎 Premium: Sticker Pack va Custom Emoji' },
   ]);
 
   process.once('SIGINT', () => bot.stop());
   process.once('SIGTERM', () => bot.stop());
 
   const me = await bot.api.getMe();
+  BOT_USERNAME = me.username || BOT_USERNAME;
   console.log(`✅ LogoMaker Telegram Bot (@${me.username}) Uzbek tilida ishga tushdi!`);
   await bot.start();
 }

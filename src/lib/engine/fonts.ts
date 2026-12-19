@@ -22,17 +22,17 @@ interface FontDef {
 }
 
 export const FONT_DEFS: Record<FontKey, FontDef> = {
-  montserrat: { pkg: 'montserrat', family: 'Montserrat', fallback: 'Arial, sans-serif' },
-  poppins: { pkg: 'poppins', family: 'Poppins', fallback: 'Arial, sans-serif' },
-  raleway: { pkg: 'raleway', family: 'Raleway', fallback: 'Arial, sans-serif' },
-  playfair: { pkg: 'playfair-display', family: 'Playfair Display', fallback: 'Georgia, serif' },
-  cormorant: { pkg: 'cormorant-garamond', family: 'Cormorant Garamond', fallback: 'Georgia, serif' },
-  orbitron: { pkg: 'orbitron', family: 'Orbitron', fallback: 'Arial, sans-serif' },
-  bebas: { pkg: 'bebas-neue', family: 'Bebas Neue', fallback: 'Impact, sans-serif' },
-  nunito: { pkg: 'nunito', family: 'Nunito', fallback: 'Arial, sans-serif' },
-  abril: { pkg: 'abril-fatface', family: 'Abril Fatface', fallback: 'Georgia, serif' },
-  russo: { pkg: 'russo-one', family: 'Russo One', fallback: 'Arial, sans-serif' },
-  greatvibes: { pkg: 'great-vibes', family: 'Great Vibes', fallback: 'cursive' },
+  montserrat: { pkg: 'montserrat', family: 'Montserrat', fallback: "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', Roboto, sans-serif" },
+  poppins: { pkg: 'poppins', family: 'Poppins', fallback: "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', Roboto, sans-serif" },
+  raleway: { pkg: 'raleway', family: 'Raleway', fallback: "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', Roboto, sans-serif" },
+  playfair: { pkg: 'playfair-display', family: 'Playfair Display', fallback: "Georgia, 'Times New Roman', Times, serif" },
+  cormorant: { pkg: 'cormorant-garamond', family: 'Cormorant Garamond', fallback: "Georgia, 'Times New Roman', Times, serif" },
+  orbitron: { pkg: 'orbitron', family: 'Orbitron', fallback: "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', Roboto, sans-serif" },
+  bebas: { pkg: 'bebas-neue', family: 'Bebas Neue', fallback: "Impact, 'Arial Narrow', 'Helvetica Neue', Arial, sans-serif" },
+  nunito: { pkg: 'nunito', family: 'Nunito', fallback: "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', Roboto, sans-serif" },
+  abril: { pkg: 'abril-fatface', family: 'Abril Fatface', fallback: "Georgia, 'Times New Roman', Times, serif" },
+  russo: { pkg: 'russo-one', family: 'Russo One', fallback: "'Helvetica Neue', Helvetica, Arial, 'Segoe UI', Roboto, sans-serif" },
+  greatvibes: { pkg: 'great-vibes', family: 'Great Vibes', fallback: "'Brush Script MT', 'Segoe Script', cursive" },
 };
 
 const SUBSET_ORDER = ['latin', 'latin-ext', 'cyrillic', 'cyrillic-ext'];
@@ -195,8 +195,11 @@ export function createTextEngine(mode: TextMode): TextEngine {
 
     if (mode === 'text' || !l.ok) {
       const ls = spacing ? ` letter-spacing="${r2(spacing * o.size)}"` : '';
-      // We position from the computed left edge to keep identical layout to path mode.
-      return `<text x="${r2(x0)}" y="${r2(y)}" ${fontFamilyAttr(o.font)} font-size="${r2(o.size)}"${ls} ${attrFill(
+      // Anchor at the exact requested coordinate (start/middle/end) so text stays
+      // perfectly centred even if a viewer substitutes a fallback font with other metrics.
+      const ax = anchor === 'start' ? x0 : x;
+      const ta = anchor === 'start' ? '' : ` text-anchor="${anchor}"`;
+      return `<text x="${r2(ax)}" y="${r2(y)}"${ta} ${fontFamilyAttr(o.font)} font-size="${r2(o.size)}"${ls} ${attrFill(
         o.fill,
         o.attrs,
       )}>${escapeXml(str)}</text>`;

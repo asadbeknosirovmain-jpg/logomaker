@@ -19,10 +19,17 @@ model User {
   language       String              @default("uz")
   linkCode       String?             @unique
   linkCodeExpiry DateTime?
+  /// Premium (Sticker Pack va Custom Emoji) — admin yoki Telegram Stars orqali beriladi
+  isPremium      Boolean             @default(false)
+  premiumUntil   DateTime?
+  /// Foydalanuvchining shaxsiy Telegram stiker paketlari (user_<id>_by_<bot>)
+  stickerSetName String?
+  emojiSetName   String?
   createdAt      DateTime            @default(now())
   updatedAt      DateTime            @updatedAt
   logos          Logo[]
   generations    GenerationHistory[]
+  payments       Payment[]
 
   @@map("users")
 }
@@ -91,4 +98,20 @@ model Logo {
 
   @@index([userId, createdAt])
   @@map("logos")
+}
+
+/// Telegram Stars (XTR) to‘lovlari tarixi
+model Payment {
+  id                      String   @id @default(cuid())
+  userId                  String
+  telegramPaymentChargeId String   @unique
+  currency                String
+  amount                  Int
+  days                    Int
+  payload                 String
+  createdAt               DateTime @default(now())
+  user                    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("payments")
 }

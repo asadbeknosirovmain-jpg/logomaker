@@ -15,6 +15,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { renderVariant, type LogoInput, type TextMode, type VariantParams } from './engine';
+import { cleanVectorSvg, readViewBox, toSquareSvg } from './svg-quality';
 
 export interface StoredLogoPayload {
   input: LogoInput;
@@ -35,58 +36,72 @@ export function sanitizeFilename(name: string): string {
   return slug || 'logomaker-logo';
 }
 
+export interface RasterOptions {
+  /** Yakuniy kvadrat kanvas tomoni (px). */
+  size: number;
+  /** Har tomondagi bo‘sh joy ulushi (0.08 = 8%). */
+  margin?: number;
+  /** Bo‘sh joylarni kesib, logotipni kanvasga to‘liq moslash. */
+  trim?: boolean;
+}
+
+/**
+ * Har qanday SVG ni shaffof fonli, tiniq kvadrat PNG ga aylantiradi.
+ *
+ * Xiralikni yo‘qotish tamoyili — rasterni HECH QACHON qayta o‘lchamlamaslik:
+ *  1. SVG filtr/raster elementlardan tozalanadi, geometricPrecision qo‘shiladi.
+ *  2. Kichik "probe" render orqali kontentning aniq chegarasi (bbox) topiladi va
+ *     vektor koordinatalariga o‘tkaziladi.
+ *  3. Kontent vektor darajasida (transform orqali) kvadrat kanvasga markazlanadi va librsvg
+ *     uni aynan yakuniy o‘lchamda rasterlaydi. Natija — vektorning o‘zi kabi tiniq chiziqlar
+ *     (oldingi "render → trim → resize" usuli chetlarni ~2–3 barobar xiralashtirardi).
+ */
+export async function renderSvgToSquarePng(svgMarkup: string, opts: RasterOptions): Promise<Buffer> {
+  const size = Math.max(16, Math.round(opts.size));
+  const margin = Math.min(0.4, Math.max(0, opts.margin ?? 0.08));
+  const clean = cleanVectorSvg(svgMarkup);
+  const box = readViewBox(clean);
+  let content = box;
+
+  if (opts.trim !== false) {
+    const probeSide = 1000;
+    const density = (72 * probeSide) / Math.max(box.width, box.height);
+    const probe = await sharp(Buffer.from(clean, 'utf8'), { density }).png().toBuffer({ resolveWithObject: true });
+    try {
+      const t = await sharp(probe.data).trim({ threshold: 1 }).toBuffer({ resolveWithObject: true });
+      const pw = probe.info.width;
+      const ph = probe.info.height;
+      if (t.info.width > 2 && t.info.height > 2) {
+        // 1px zaxira — antialias chetlari kesilib qolmasin
+        const left = Math.max(0, -(t.info.trimOffsetLeft ?? 0) - 1);
+        const top = Math.max(0, -(t.info.trimOffsetTop ?? 0) - 1);
+        const w = Math.min(pw - left, t.info.width + 2);
+        const h = Math.min(ph - top, t.info.height + 2);
+        content = {
+          x: box.x + (left / pw) * box.width,
+          y: box.y + (top / ph) * box.height,
+          width: (w / pw) * box.width,
+          height: (h / ph) * box.height,
+        };
+      }
+    } catch {
+      /* bir xil alfa — kesish shart emas */
+    }
+  }
+
+  const square = toSquareSvg(clean, { size, margin, box: content });
+  return sharp(Buffer.from(square, 'utf8'), { density: 72 })
+    .png({ compressionLevel: 9, adaptiveFiltering: true })
+    .toBuffer();
+}
+
 /**
  * Renders any SVG markup onto a transparent square PNG of `size x size` pixels
- * (minimum 1024x1024) while preserving proportions and centering accurately.
+ * (minimum 1024x1024, maximum 4096x4096) — rasterized directly at the final size, never resized.
  */
 export async function renderTransparentPngBuffer(svgMarkup: string, size = 1024): Promise<Buffer> {
   const targetSize = Math.min(4096, Math.max(1024, Math.round(size)));
-  // Leave an 8% breathing margin around the artwork so wide or tall marks never clip
-  const innerMax = Math.round(targetSize * 0.84);
-
-  // High-density rasterization of vector paths before fitting
-  const fittedLogo = await sharp(Buffer.from(svgMarkup, 'utf8'), { density: 300 })
-    .resize({
-      width: innerMax,
-      height: innerMax,
-      fit: 'inside',
-      withoutEnlargement: false,
-    })
-    .png()
-    .toBuffer();
-
-  // Trim any excess empty space around the vector artwork, then center precisely on transparent canvas
-  let trimmed = fittedLogo;
-  try {
-    const candidate = await sharp(fittedLogo).trim().png().toBuffer();
-    const meta = await sharp(candidate).metadata();
-    if (meta.width && meta.height && meta.width > 8 && meta.height > 8) {
-      trimmed = await sharp(candidate)
-        .resize({
-          width: innerMax,
-          height: innerMax,
-          fit: 'inside',
-        })
-        .png()
-        .toBuffer();
-    }
-  } catch {
-    // If trim fails on completely uniform alpha, keep `fittedLogo`
-  }
-
-  const finalPng = await sharp({
-    create: {
-      width: targetSize,
-      height: targetSize,
-      channels: 4,
-      background: { r: 0, g: 0, b: 0, alpha: 0 },
-    },
-  })
-    .composite([{ input: trimmed, gravity: 'center' }])
-    .png({ compressionLevel: 9, adaptiveFiltering: true })
-    .toBuffer();
-
-  return finalPng;
+  return renderSvgToSquarePng(svgMarkup, { size: targetSize, margin: 0.08 });
 }
 
 /**
@@ -103,7 +118,8 @@ export async function exportLogoPng(
   const pngDir = path.join(root, 'png');
   await fs.mkdir(pngDir, { recursive: true });
 
-  const fileName = `${logoId}-${targetSize}.png`;
+  // `-hq` suffiksi: eski (past sifatli) kesh fayllar avtomatik qayta render qilinadi
+  const fileName = `${logoId}-${targetSize}-hq.png`;
   const absolutePath = path.join(pngDir, fileName);
   const relativePath = path.posix.join('png', fileName);
 
@@ -143,16 +159,8 @@ export function convertLogoToSvg(
     }
   }
 
-  // Remove fixed pixel width/height on root <svg> so vector editors treat it as infinitely scalable via viewBox
-  const scalable = svg.replace(
-    /^<svg\s+([^>]*?)>/,
-    (_full, attrs: string) => {
-      const cleaned = attrs
-        .replace(/\swidth="[^"]*"/g, '')
-        .replace(/\sheight="[^"]*"/g, '');
-      return `<svg ${cleaned}>`;
-    },
-  );
+  // Aniq 1024×1024 viewBox, filtrsiz, markazlangan, geometricPrecision bilan
+  const square = toSquareSvg(svg, { size: 1024, margin: 0.08 });
 
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<!-- Generated by LogoMaker Vector Engine (transparent background) -->\n${scalable}\n`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<!-- Generated by LogoMaker Vector Engine (clean vector, transparent background) -->\n${square}\n`;
 }

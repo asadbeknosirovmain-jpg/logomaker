@@ -156,3 +156,16 @@ npm run bot
 *(Or use `npm run bot:dev` for auto-reload during development.)*
 
 To link your Web Studio history with your Telegram account, open **http://localhost:3000/profile**, click **Generate Sync Code**, and send `/link CODE` to your Telegram bot.
+
+---
+
+## 🎟 Sticker, Custom Emoji va Premium
+
+- **Clean Vector**: barcha SVG lar `shape-rendering/text-rendering="geometricPrecision"` bilan, eksport `viewBox="0 0 1024 1024"` kvadratda, filtr/blur/base64 rastrlarsiz (`src/lib/svg-quality.ts`).
+- **Tiniq PNG**: kontent chegarasi vektorda hisoblanadi va librsvg aynan yakuniy o‘lchamda rasterlaydi — resize yo‘q (`renderSvgToSquarePng`, `src/lib/export.ts`).
+- **Stiker**: 512×512 `.webp` (≤ 512 KB), kontursiz / oq / neon kontur; **Custom Emoji**: 100×100 `.webp` (`src/lib/sticker.ts`).
+- **Sticker Pack**: `uploadStickerFile` → `addStickerToSet` / `createNewStickerSet`, nomi `user_<id>_by_<bot>` (`src/lib/telegram-stickers.ts`). Animatsiyali `.webm`/`.tgs` fayllarni ham paketga qo‘shish mumkin.
+- **Premium**: `users.isPremium` / `users.premiumUntil`, Telegram Stars (XTR) to‘lovi (`/premium`), admin: `/give_premium <telegram_id> <kun>`, `/revoke_premium <telegram_id>` (`ADMIN_IDS`).
+- **Tashqi bot integratsiyasi**: deep-link `https://t.me/<STICKER_BOT_USERNAME>?start=logo_<id>`, REST `GET /api/logos/<id>/sticker?type=sticker|emoji&border=white`, HMAC imzoli webhook (`src/lib/sticker-bridge.ts`).
+
+Yangi DB maydonlari uchun bir marta: `npx prisma db push`. Test: `npm run test:sticker`.

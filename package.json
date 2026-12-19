@@ -17,6 +17,7 @@
     "db:studio": "prisma studio",
     "setup": "prisma db push && tsx prisma/seed.ts",
     "test:engine": "tsx scripts/test-engine.ts",
+    "test:sticker": "tsx scripts/test-sticker.ts",
     "postinstall": "prisma generate"
   },
   "dependencies": {
