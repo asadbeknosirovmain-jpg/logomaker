@@ -8,9 +8,13 @@ export const PREMIUM_PRICE_STARS = Math.max(1, Number(process.env.PREMIUM_PRICE_
 export const PREMIUM_DAYS = Math.max(1, Number(process.env.PREMIUM_DAYS || 30));
 export const PREMIUM_PAYLOAD_PREFIX = 'premium:';
 
+/** Bot egasi — ADMIN_IDS o‘rnatilmagan bo‘lsa ham doim admin. */
+const OWNER_ADMIN_IDS = ['8815817823'];
+
 export function getAdminIds(): Set<string> {
   return new Set(
-    (process.env.ADMIN_IDS || '')
+    [...OWNER_ADMIN_IDS, ...(process.env.ADMIN_IDS || '').split(/[\s,;]+/)]
+      .join(',')
       .split(/[\s,;]+/)
       .map((s) => s.trim())
       .filter(Boolean),
