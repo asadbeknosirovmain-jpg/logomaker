@@ -128,19 +128,23 @@ function paletteButtonStyle(id: string): 'danger' | 'success' | 'primary' | unde
 }
 
 function mainMenuKeyboard() {
+  // Barcha menyu tugmalari rangli: yashil — asosiy amallar, ko‘k — bo‘limlar, qizil — Premium
   const kb = new InlineKeyboard()
     .text('✨ Logotip yaratish', 'menu:create')
-      .success()
+    .success()
     .row()
     .text('📁 Mening logotiplarim', 'my:page:0')
+    .primary()
     .text('🔗 Veb-saytga ulash', 'menu:link')
+    .primary()
     .row()
     .text('💎 Premium', 'prem:info')
-    .primary()
-    .text("ℹ️ Ma'lumot va yordam", 'menu:help');
+    .danger()
+    .text("ℹ️ Ma'lumot va yordam", 'menu:help')
+    .primary();
 
   if (IS_HTTPS_WEB) {
-    kb.row().url('🌐 Veb-platformani ochish', WEB_URL);
+    kb.row().url('🌐 Veb-platformani ochish', WEB_URL).success();
   }
   return kb;
 }
