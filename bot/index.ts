@@ -118,14 +118,24 @@ function uzPalette(id: string) {
   return PALETTES.find((p) => p.id === id)?.uz ?? id;
 }
 
+/** Telegram tugma uslubi palitraga mos: qizil/to‘q sariq — qizil, yashil — yashil, ko‘k/binafsha — ko‘k. */
+function paletteButtonStyle(id: string): 'danger' | 'success' | 'primary' | undefined {
+  if (id === 'red' || id === 'orange') return 'danger';
+  if (id === 'green') return 'success';
+  if (id === 'blue' || id === 'purple') return 'primary';
+  return undefined;
+}
+
 function mainMenuKeyboard() {
   const kb = new InlineKeyboard()
     .text('✨ Logotip yaratish', 'menu:create')
+      .success()
     .row()
     .text('📁 Mening logotiplarim', 'my:page:0')
     .text('🔗 Veb-saytga ulash', 'menu:link')
     .row()
     .text('💎 Premium', 'prem:info')
+    .primary()
     .text("ℹ️ Ma'lumot va yordam", 'menu:help');
 
   if (IS_HTTPS_WEB) {
@@ -160,7 +170,7 @@ function categoryKeyboard(page = 0) {
 function paletteKeyboard() {
   const kb = new InlineKeyboard();
   PALETTES.forEach((p, idx) => {
-    kb.text(`${p.emoji} ${p.uz}`, `pal:${p.id}`);
+    kb.text(`${p.emoji} ${p.uz}`, `pal:${p.id}`).style(paletteButtonStyle(p.id));
     if (idx % 2 === 1) kb.row();
   });
   if (PALETTES.length % 2 === 1) kb.row();
@@ -182,14 +192,20 @@ function styleKeyboard() {
 function logoActionKeyboard(logoId: string, isFavorite: boolean) {
   const kb = new InlineKeyboard()
     .text('📥 PNG yuklab olish (1024px)', `dl:png:${logoId}:1024`)
+    .success()
     .row()
     .text('✒️ SVG formatga o‘girish', `dl:svg:${logoId}`)
+    .success()
     .text('💎 HD PNG (2048px)', `dl:png:${logoId}:2048`)
+    .success()
     .row()
     .text('🎨 Rangni o‘zgartirish', `clr:m:${logoId}`)
+    .primary()
     .text('🎟 Stiker / 😀 Emoji', `stk:m:${logoId}`)
+    .primary()
     .row()
     .text(isFavorite ? '❤️ Sevimlilarda' : '🤍 Sevimlilarga saqlash', `fav:${logoId}`);
+  if (isFavorite) kb.danger();
 
   if (IS_HTTPS_WEB) {
     kb.url('🌐 Vebda ko‘rish', `${WEB_URL}/logos/${logoId}`);
@@ -311,8 +327,10 @@ async function runTelegramGeneration(ctx: Context, draft: DraftSession) {
 
     const afterKb = new InlineKeyboard()
       .text('🔄 Yana 4 ta variant yaratish', 'gen:again')
+      .primary()
       .row()
       .text('✨ Yangi brend yaratish', 'menu:create')
+      .success()
       .text('📁 Mening logotiplarim', 'my:page:0')
       .row()
       .text('🏠 Asosiy menyu', 'menu:home');
@@ -411,6 +429,7 @@ async function showPremiumInfo(ctx: Context) {
     `💰 Narxi: <b>${PREMIUM_PRICE_STARS} ⭐ Telegram Stars</b> — ${PREMIUM_DAYS} kun`;
   const kb = new InlineKeyboard()
     .text(`⭐ ${PREMIUM_PRICE_STARS} Stars evaziga sotib olish`, 'prem:buy')
+    .success()
     .row()
     .text('🏠 Asosiy menyu', 'menu:home');
   await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb });
@@ -438,8 +457,10 @@ async function requirePremium(ctx: Context): Promise<boolean> {
       parse_mode: 'HTML',
       reply_markup: new InlineKeyboard()
         .text(`⭐ Premium olish (${PREMIUM_PRICE_STARS} Stars)`, 'prem:buy')
+        .success()
         .row()
-        .text('💎 Premium haqida', 'prem:info'),
+        .text('💎 Premium haqida', 'prem:info')
+        .primary(),
     },
   );
   return false;
@@ -548,16 +569,21 @@ function stickerMenuKeyboard(logoId: string, border: StickerBorder) {
   const mark = (x: StickerBorder) => (x === border ? '✅ ' : '');
   const kb = new InlineKeyboard()
     .text(`${mark('white')}⚪ Oq kontur`, `stk:s:${logoId}:w`)
+    .style(border === 'white' ? 'primary' : undefined)
     .text(`${mark('neon')}💠 Neon 💎`, `stk:s:${logoId}:g`)
+    .style(border === 'neon' ? 'primary' : undefined)
     .text(`${mark('none')}▫️ Kontursiz`, `stk:s:${logoId}:n`)
+    .style(border === 'none' ? 'primary' : undefined)
     .row()
     .text('📦 Hammasini paketimga qo‘shish 💎', `stk:p:${logoId}:a:${b}`)
+    .success()
     .row()
     .text('📦 Logo', `stk:p:${logoId}:l:${b}`)
     .text('📦 Belgi', `stk:p:${logoId}:i:${b}`)
     .text('📦 Badge', `stk:p:${logoId}:b:${b}`)
     .row()
     .text('😀 Custom Emoji yasash 💎', `stk:e:${logoId}`)
+    .primary()
     .row()
     .text('📥 .webp fayllarni yuklab olish', `stk:d:${logoId}:${b}`)
     .row()
@@ -608,7 +634,9 @@ async function addAssetsToPack(
       (kind === 'emoji' ? `\n\nℹ️ <i>Custom Emoji’lardan xabarlarda foydalanish uchun Telegram Premium kerak.</i>` : ''),
     {
       parse_mode: 'HTML',
-      reply_markup: new InlineKeyboard().url(kind === 'emoji' ? '😀 Emoji paketni ochish' : '📦 Paketni ochish', last.url),
+      reply_markup: new InlineKeyboard()
+        .url(kind === 'emoji' ? '😀 Emoji paketni ochish' : '📦 Paketni ochish', last.url)
+        .success(),
     },
   );
 }
@@ -749,7 +777,7 @@ bot.callbackQuery(/^stk:a:(.+)$/, async (ctx) => {
       `• <b>.webm</b> (VP9, 512 px, ≤ 3 soniya, ≤ 256 KB)\n` +
       `• <b>.tgs</b> (Lottie, 512×512, ≤ 64 KB)\n\n` +
       `Faylni <b>hujjat (document)</b> sifatida yuboring — u stiker paketingizga qo‘shiladi.`,
-    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', 'menu:home') },
+    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', 'menu:home').danger() },
   );
 });
 
@@ -780,7 +808,7 @@ function colorKeyboard(logoId: string) {
   const kb = new InlineKeyboard();
   const presets = PALETTES.filter((p) => p.id !== 'custom');
   presets.forEach((p, i) => {
-    kb.text(`${p.emoji} ${p.uz}`, `clr:p:${logoId}:${p.id}`);
+    kb.text(`${p.emoji} ${p.uz}`, `clr:p:${logoId}:${p.id}`).style(paletteButtonStyle(p.id));
     if (i % 3 === 2) kb.row();
   });
   if (presets.length % 3) kb.row();
@@ -791,8 +819,10 @@ function colorKeyboard(logoId: string) {
     .text('◐ Ikki rang', `clr:g:${logoId}:duo`)
     .row()
     .text('✏️ O‘z rangimni yozaman (HEX)', `clr:c:${logoId}`)
+    .primary()
     .row()
-    .text('✅ Tayyor', `clr:b:${logoId}`);
+    .text('✅ Tayyor', `clr:b:${logoId}`)
+    .success();
   return kb;
 }
 
@@ -851,7 +881,7 @@ bot.callbackQuery(/^clr:c:(.+)$/, async (ctx) => {
   await ctx.reply(
     `✏️ <b>O‘z ranglaringizni yozing</b>\n\nAsosiy va qo‘shimcha HEX rang kodini bo‘sh joy bilan yuboring.\n` +
       `Masalan: <code>#e11d48 #f59e0b</code>\n\n💡 Rang kodini tanlash uchun: <i>Google’da “color picker” deb yozing.</i>`,
-    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', `clr:x`) },
+    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', `clr:x`).danger() },
   );
 });
 
@@ -927,6 +957,7 @@ async function showUserLogosPage(ctx: Context, userId: string, page: number, edi
       `Birinchi professional logotipingizni hoziroq yarating!`;
     const kb = new InlineKeyboard()
       .text('✨ Logotip yaratish', 'menu:create')
+      .success()
       .row()
       .text('🏠 Asosiy menyu', 'menu:home');
     if (edit && ctx.callbackQuery?.message && 'text' in ctx.callbackQuery.message && ctx.callbackQuery.message.text) {
@@ -953,7 +984,7 @@ async function showUserLogosPage(ctx: Context, userId: string, page: number, edi
     if (page < totalPages - 1) kb.text('Keyingi ➡️', `my:page:${page + 1}`);
     kb.row();
   }
-  kb.text('✨ Yangi logotip', 'menu:create').text('🏠 Menyuga', 'menu:home');
+  kb.text('✨ Yangi logotip', 'menu:create').success().text('🏠 Menyuga', 'menu:home');
 
   const msg =
     `📁 <b>Mening logotiplarim</b> (Jami: <b>${total}</b> ta)\n\n` +
@@ -998,6 +1029,7 @@ bot.on('callback_query:data', async (ctx) => {
       `🌐 Veb-platforma manzili: ${WEB_URL}`;
     const kb = new InlineKeyboard()
       .text('✨ Logotip yaratish', 'menu:create')
+      .success()
       .row()
       .text('🏠 Asosiy menyu', 'menu:home');
     if (ctx.callbackQuery.message && 'text' in ctx.callbackQuery.message && ctx.callbackQuery.message.text) {
@@ -1030,7 +1062,7 @@ bot.on('callback_query:data', async (ctx) => {
     const prompt =
       `✏️ <b>1-qadam (5 tadan): Brend nomini kiriting</b>\n\n` +
       `Logotipda yoziladigan brend yoki loyiha nomini yuboring (masalan: <i>NovaPulse</i>, <i>Zamin Cafe</i>, <i>Aurelia</i>):`;
-    const kb = new InlineKeyboard().text('❌ Bekor qilish', 'menu:home');
+    const kb = new InlineKeyboard().text('❌ Bekor qilish', 'menu:home').danger();
     if (ctx.callbackQuery.message && 'text' in ctx.callbackQuery.message && ctx.callbackQuery.message.text) {
       await ctx.editMessageText(prompt, { parse_mode: 'HTML', reply_markup: kb });
     } else {
@@ -1138,7 +1170,8 @@ bot.on('callback_query:data', async (ctx) => {
     await ctx.answerCallbackQuery('Yangi variantlar yaratilmoqda...');
     if (!s.brandName) {
       await ctx.reply('Iltimos, avval brend nomini kiriting:', {
-        reply_markup: new InlineKeyboard().text('✨ Logotip yaratish', 'menu:create'),
+        reply_markup: new InlineKeyboard().text('✨ Logotip yaratish', 'menu:create')
+      .success(),
       });
       return;
     }
