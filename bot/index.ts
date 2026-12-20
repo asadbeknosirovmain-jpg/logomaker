@@ -21,6 +21,7 @@ import { renderSvgToSquarePng, sanitizeFilename } from '../src/lib/export';
 import {
   findUserByAnyId,
   formatDateUz,
+  getAdminIds,
   grantPremium,
   isAdmin,
   hasPremiumAccess,
@@ -51,6 +52,14 @@ import {
   type RecolorChange,
 } from '../src/lib/logo-service';
 import { prisma } from '../src/lib/prisma';
+import {
+  ADMIN_PAGE_SIZE,
+  getAdminStats,
+  getUserCard,
+  listBroadcastTargets,
+  listRecentPayments,
+  listUsersPage,
+} from '../src/lib/admin';
 
 const BOT_TOKEN = process.env.BOT_TOKEN?.trim() || '';
 const WEB_URL = (process.env.WEB_URL || 'http://localhost:3000').replace(/\/+$/, '');
@@ -73,13 +82,17 @@ type WizardStep =
   | 'await_custom_colors'
   | 'await_link_code'
   | 'await_anim_sticker'
-  | 'await_recolor_hex';
+  | 'await_recolor_hex'
+  | 'await_admin_find'
+  | 'await_admin_broadcast';
 
 /** Bot username (paket nomi `_by_<bot>` uchun). start() da getMe orqali aniqlanadi. */
 let BOT_USERNAME = (process.env.BOT_USERNAME || 'Logotipyasashbot').replace(/^@/, '');
 
 interface DraftSession {
   step: WizardStep;
+  /** Admin: tasdiqlanishini kutayotgan ommaviy xabar (copyMessage manbasi) */
+  adminBroadcast?: { chatId: number; messageId: number } | null;
   brandName: string;
   description: string;
   industry: IndustryId;
@@ -155,7 +168,7 @@ function colorizeInlineKeyboard(markup: unknown) {
   for (const row of rows) for (const btn of row) if (btn && !btn.style) btn.style = autoButtonStyle(btn);
 }
 
-function mainMenuKeyboard() {
+function mainMenuKeyboard(tgId?: number) {
   // Barcha menyu tugmalari rangli: yashil — asosiy amallar, ko‘k — bo‘limlar, qizil — Premium
   const kb = new InlineKeyboard()
     .text('✨ Logotip yaratish', 'menu:create')
@@ -173,6 +186,9 @@ function mainMenuKeyboard() {
 
   if (IS_HTTPS_WEB) {
     kb.row().url('🌐 Veb-platformani ochish', WEB_URL).success();
+  }
+  if (isAdmin(tgId)) {
+    kb.row().text('👑 Admin panel', 'adm:home').danger();
   }
   return kb;
 }
@@ -290,9 +306,9 @@ async function sendWelcome(ctx: Context, edit = false) {
     `Quyidagi menyudan kerakli bo‘limni tanlang 👇`;
 
   if (edit && ctx.callbackQuery?.message && 'text' in ctx.callbackQuery.message && ctx.callbackQuery.message.text) {
-    await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() });
+    await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: mainMenuKeyboard(ctx.from?.id) });
   } else {
-    await ctx.reply(text, { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() });
+    await ctx.reply(text, { parse_mode: 'HTML', reply_markup: mainMenuKeyboard(ctx.from?.id) });
   }
 }
 
@@ -377,7 +393,7 @@ async function runTelegramGeneration(ctx: Context, draft: DraftSession) {
     console.error('[Telegram generation error]', err);
     await ctx.reply(
       `❌ Logotip yaratishda xatolik yuz berdi. Iltimos, /start buyrug‘i orqali qayta urinib ko‘ring.`,
-      { reply_markup: mainMenuKeyboard() },
+      { reply_markup: mainMenuKeyboard(ctx.from?.id) },
     );
   }
 }
@@ -428,12 +444,12 @@ bot.command('link', async (ctx) => {
   if (ok) {
     await ctx.reply(
       `✅ <b>Muvaffaqiyatli ulandi!</b> Endi veb-sayt va Telegram botdagi barcha logotiplaringiz yagona hisobda sinxron ishlaydi.`,
-      { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() },
+      { parse_mode: 'HTML', reply_markup: mainMenuKeyboard(ctx.from?.id) },
     );
   } else {
     await ctx.reply(
       `❌ Kod noto‘g‘ri yoki muddati tugagan. Veb-saytdagi Profile bo‘limidan yangi kod olib qayta urinib ko‘ring.`,
-      { reply_markup: mainMenuKeyboard() },
+      { reply_markup: mainMenuKeyboard(ctx.from?.id) },
     );
   }
 });
@@ -462,11 +478,13 @@ async function showPremiumInfo(ctx: Context) {
     `• ⚪ Oq va 💠 neon kontur (sticker border)\n` +
     `• 🎞 Animatsiyali stikerlar (.webm / .tgs) ni paketga qo‘shish\n\n` +
     `💰 Narxi: <b>${PREMIUM_PRICE_STARS} ⭐ Telegram Stars</b> — ${PREMIUM_DAYS} kun`;
-  const kb = new InlineKeyboard()
-    .text(`⭐ ${PREMIUM_PRICE_STARS} Stars evaziga sotib olish`, 'prem:buy')
-    .success()
-    .row()
-    .text('🏠 Asosiy menyu', 'menu:home');
+  const kb = new InlineKeyboard();
+  if (!isAdmin(ctx.from?.id)) {
+    kb.text(`⭐ ${PREMIUM_PRICE_STARS} Stars evaziga sotib olish`, 'prem:buy').success().row();
+  } else {
+    kb.text('👑 Admin panel', 'adm:home').danger().row();
+  }
+  kb.text('🏠 Asosiy menyu', 'menu:home');
   await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb });
 }
 
@@ -500,6 +518,338 @@ async function requirePremium(ctx: Context): Promise<boolean> {
   );
   return false;
 }
+
+// ───────────────────────────── ADMIN PANEL ─────────────────────────────
+/** Callback tugmalar uchun: admin bo‘lmasa ogohlantiradi va false qaytaradi. */
+async function guardAdmin(ctx: Context): Promise<boolean> {
+  if (isAdmin(ctx.from?.id)) return true;
+  if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: '⛔ Bu bo‘lim faqat administratorlar uchun.', show_alert: true });
+  else await ctx.reply('⛔ Bu bo‘lim faqat administratorlar uchun.');
+  return false;
+}
+
+/** Tugma bosilgan matnli xabarni tahrirlaydi, bo‘lmasa yangi xabar yuboradi. */
+async function adminRender(ctx: Context, text: string, kb: InlineKeyboard) {
+  const msg = ctx.callbackQuery?.message;
+  if (msg && 'text' in msg && msg.text) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: kb });
+      return;
+    } catch (e) {
+      if (String((e as Error).message).includes('message is not modified')) return;
+    }
+  }
+  await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb });
+}
+
+function adminHomeKeyboard() {
+  return new InlineKeyboard()
+    .text('👥 Foydalanuvchilar', 'adm:users:0')
+    .primary()
+    .text('🔎 Qidirish', 'adm:find')
+    .primary()
+    .row()
+    .text('💎 Premium berish', 'adm:grant')
+    .success()
+    .text('💰 To‘lovlar', 'adm:pay')
+    .primary()
+    .row()
+    .text('📢 Hammaga xabar yuborish', 'adm:bc')
+    .danger()
+    .row()
+    .text('🔄 Yangilash', 'adm:home')
+    .primary()
+    .text('🏠 Asosiy menyu', 'menu:home')
+    .primary();
+}
+
+async function showAdminPanel(ctx: Context) {
+  const st = await getAdminStats();
+  const text =
+    `👑 <b>Admin panel</b>\n\n` +
+    `📊 <b>Statistika</b> (${formatDateUz(new Date())})\n` +
+    `👥 Foydalanuvchilar: <b>${st.usersTotal}</b> (Telegram: ${st.usersTelegram})\n` +
+    `🆕 Yangi: bugun <b>+${st.usersToday}</b> · 7 kunda <b>+${st.usersWeek}</b>\n` +
+    `🎨 Logotiplar: <b>${st.logosTotal}</b> (bugun +${st.logosToday})\n` +
+    `💎 Faol Premium: <b>${st.premiumActive}</b>\n` +
+    `⭐ Stars daromadi: <b>${st.starsTotal}</b> (7 kunda ${st.starsWeek}) · to‘lovlar: ${st.paymentsTotal}\n\n` +
+    `Kerakli bo‘limni tanlang 👇`;
+  await adminRender(ctx, text, adminHomeKeyboard());
+}
+
+function shortName(u: { name: string | null; username: string | null; telegramId: string | null; id: string }) {
+  const base = u.name || (u.username ? `@${u.username}` : '') || u.telegramId || u.id.slice(0, 8);
+  return base.length > 28 ? `${base.slice(0, 27)}…` : base;
+}
+
+async function showAdminUserCard(ctx: Context, userId: string) {
+  const u = await getUserCard(userId);
+  if (!u) {
+    await adminRender(ctx, '❌ Foydalanuvchi topilmadi.', new InlineKeyboard().text('👑 Admin panel', 'adm:home'));
+    return;
+  }
+  const lastPay = u.payments[0];
+  const text =
+    `👤 <b>${escapeHtml(u.name || 'Nomsiz')}</b>${u.username ? ` (@${escapeHtml(u.username)})` : ''}\n\n` +
+    `🆔 Telegram ID: <code>${escapeHtml(u.telegramId || '—')}</code>\n` +
+    `📅 Ro‘yxatdan o‘tgan: ${formatDateUz(u.createdAt)}\n` +
+    `🎨 Logotiplar: <b>${u._count.logos}</b>\n` +
+    `💰 To‘lovlar: <b>${u._count.payments}</b>${lastPay ? ` (oxirgisi ${formatDateUz(lastPay.createdAt)}, ⭐${lastPay.amount})` : ''}\n` +
+    `${premiumStatusText(u)}`;
+  const kb = new InlineKeyboard()
+    .text('💎 +7 kun', `adm:g:${u.id}:7`)
+    .success()
+    .text('💎 +30 kun', `adm:g:${u.id}:30`)
+    .success()
+    .text('💎 +365 kun', `adm:g:${u.id}:365`)
+    .success()
+    .row();
+  if (isPremiumActive(u)) kb.text('🚫 Premiumni olib qo‘yish', `adm:r:${u.id}`).danger().row();
+  kb.text('⬅️ Foydalanuvchilar', 'adm:users:0').primary().text('👑 Admin panel', 'adm:home').danger();
+  await adminRender(ctx, text, kb);
+}
+
+async function notifyPremiumGranted(api: Context['api'], telegramId: string | null, days: number) {
+  if (!telegramId) return;
+  try {
+    await api.sendMessage(
+      Number(telegramId),
+      `🎉 <b>Tabriklaymiz!</b> Sizga <b>${days} kunlik LogoMaker Premium</b> taqdim etildi.\n` +
+        `Endi logotiplaringizdan shaxsiy Sticker Pack va Custom Emoji yasashingiz mumkin!`,
+      { parse_mode: 'HTML' },
+    );
+  } catch {
+    /* foydalanuvchi botni bloklagan bo‘lishi mumkin */
+  }
+}
+
+bot.command('admin', async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  getSession(ctx.from!.id).step = 'idle';
+  await showAdminPanel(ctx);
+});
+
+bot.command('id', async (ctx) => {
+  const id = ctx.from?.id;
+  await ctx.reply(
+    `🆔 Sizning Telegram ID: <code>${id}</code>\n` + (isAdmin(id) ? '👑 Holat: <b>Administrator</b>' : '👤 Holat: foydalanuvchi'),
+    { parse_mode: 'HTML' },
+  );
+});
+
+bot.callbackQuery('adm:home', async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery();
+  const s = getSession(ctx.from.id);
+  s.step = 'idle';
+  s.adminBroadcast = null;
+  await showAdminPanel(ctx);
+});
+
+bot.callbackQuery(/^adm:users:(\d+)$/, async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery();
+  const page = Number(ctx.match[1]);
+  const { total, users, pages } = await listUsersPage(page);
+  const kb = new InlineKeyboard();
+  for (const u of users) {
+    const mark = isAdmin(u.telegramId ?? undefined) ? '👑 ' : isPremiumActive(u) ? '💎 ' : '';
+    kb.text(`${mark}${shortName(u)} · ${u._count.logos} logo`, `adm:u:${u.id}`).primary().row();
+  }
+  if (page > 0) kb.text('⬅️ Oldingi', `adm:users:${page - 1}`);
+  kb.text(`${page + 1}/${pages}`, 'noop');
+  if (page < pages - 1) kb.text('Keyingi ➡️', `adm:users:${page + 1}`);
+  kb.row().text('👑 Admin panel', 'adm:home').danger();
+  await adminRender(
+    ctx,
+    `👥 <b>Foydalanuvchilar</b> — jami <b>${total}</b>\n` +
+      `Yangilari birinchi, har sahifada ${ADMIN_PAGE_SIZE} ta. 💎 — Premium, 👑 — admin.\n` +
+      `Batafsil ko‘rish va Premium berish uchun foydalanuvchini tanlang 👇`,
+    kb,
+  );
+});
+
+bot.callbackQuery(/^adm:u:(.+)$/, async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery();
+  await showAdminUserCard(ctx, ctx.match[1]);
+});
+
+bot.callbackQuery(/^adm:g:(.+):(\d+)$/, async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  const [, userId, daysRaw] = ctx.match;
+  const days = Math.min(3650, Math.max(1, Number(daysRaw)));
+  const updated = await grantPremium(userId, days).catch(() => null);
+  if (!updated) {
+    await ctx.answerCallbackQuery({ text: '❌ Foydalanuvchi topilmadi.', show_alert: true });
+    return;
+  }
+  await ctx.answerCallbackQuery(`✅ +${days} kun Premium berildi`);
+  await notifyPremiumGranted(ctx.api, updated.telegramId, days);
+  await showAdminUserCard(ctx, userId);
+});
+
+bot.callbackQuery(/^adm:r:(.+)$/, async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  const ok = await revokePremium(ctx.match[1]).then(() => true).catch(() => false);
+  await ctx.answerCallbackQuery(ok ? '🚫 Premium olib qo‘yildi' : '❌ Foydalanuvchi topilmadi');
+  await showAdminUserCard(ctx, ctx.match[1]);
+});
+
+bot.callbackQuery(/^adm:(find|grant)$/, async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery();
+  getSession(ctx.from.id).step = 'await_admin_find';
+  const hint =
+    ctx.match[1] === 'grant'
+      ? '💎 <b>Premium berish</b>\n\nFoydalanuvchining <b>Telegram ID</b> sini yoki <b>@username</b> ini yuboring — keyin muddatni tanlaysiz.'
+      : '🔎 <b>Foydalanuvchini qidirish</b>\n\n<b>Telegram ID</b> yoki <b>@username</b> yuboring.';
+  await ctx.reply(`${hint}\n\n<i>Foydalanuvchi avval botga /start yuborgan bo‘lishi kerak.</i>`, {
+    parse_mode: 'HTML',
+    reply_markup: new InlineKeyboard().text('❌ Bekor qilish', 'adm:home').danger(),
+  });
+});
+
+bot.callbackQuery('adm:pay', async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery();
+  const [st, list] = await Promise.all([getAdminStats(), listRecentPayments(10)]);
+  const lines = list.map(
+    (p) =>
+      `• ${formatDateUz(p.createdAt)} — ⭐<b>${p.amount}</b> · ${escapeHtml(p.user.name || p.user.username || p.user.telegramId || '—')}` +
+      `${p.user.username ? ` (@${escapeHtml(p.user.username)})` : ''} · ${p.days} kun`,
+  );
+  await adminRender(
+    ctx,
+    `💰 <b>To‘lovlar</b>\n\n` +
+      `Jami: <b>${st.paymentsTotal}</b> ta · ⭐ <b>${st.starsTotal}</b> Stars (7 kunda ${st.starsWeek})\n\n` +
+      (lines.length ? `<b>Oxirgi to‘lovlar:</b>\n${lines.join('\n')}` : 'Hozircha to‘lovlar yo‘q.'),
+    new InlineKeyboard().text('👑 Admin panel', 'adm:home').danger(),
+  );
+});
+
+// ── Ommaviy xabar (broadcast) ──
+let broadcastRunning = false;
+
+bot.callbackQuery('adm:bc', async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery();
+  if (broadcastRunning) {
+    await ctx.reply('⏳ Oldingi xabar hali yuborilmoqda. Tugashini kuting.');
+    return;
+  }
+  const s = getSession(ctx.from.id);
+  s.step = 'await_admin_broadcast';
+  s.adminBroadcast = null;
+  await ctx.reply(
+    `📢 <b>Hammaga xabar yuborish</b>\n\n` +
+      `Barcha foydalanuvchilarga yuboriladigan xabarni shu yerga yuboring: matn, rasm, video yoki fayl.\n` +
+      `Yuborishdan oldin sizdan tasdiq so‘raladi.`,
+    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', 'adm:bc:no').danger() },
+  );
+});
+
+bot.callbackQuery('adm:bc:no', async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  await ctx.answerCallbackQuery('Bekor qilindi');
+  const s = getSession(ctx.from.id);
+  s.step = 'idle';
+  s.adminBroadcast = null;
+  await showAdminPanel(ctx);
+});
+
+bot.callbackQuery('adm:bc:go', async (ctx) => {
+  if (!(await guardAdmin(ctx))) return;
+  const s = getSession(ctx.from.id);
+  const src = s.adminBroadcast;
+  s.adminBroadcast = null;
+  if (!src) {
+    await ctx.answerCallbackQuery({ text: 'Xabar topilmadi — qaytadan boshlang.', show_alert: true });
+    return;
+  }
+  if (broadcastRunning) {
+    await ctx.answerCallbackQuery({ text: '⏳ Oldingi xabar hali yuborilmoqda.', show_alert: true });
+    return;
+  }
+  await ctx.answerCallbackQuery('Yuborish boshlandi');
+  const targets = await listBroadcastTargets();
+  await adminRender(ctx, `⏳ Xabar <b>${targets.length}</b> ta foydalanuvchiga yuborilmoqda... Tugagach hisobot keladi.`, new InlineKeyboard());
+  broadcastRunning = true;
+  const adminChat = ctx.chat!.id;
+  // Uzoq davom etadi — bot boshqa xabarlarga javob berishda davom etishi uchun fonda ishlaydi
+  void (async () => {
+    let ok = 0;
+    let failed = 0;
+    for (const tg of targets) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await bot.api.copyMessage(Number(tg), src.chatId, src.messageId);
+          ok++;
+          break;
+        } catch (e) {
+          const retry = (e as { parameters?: { retry_after?: number } }).parameters?.retry_after;
+          if (retry && attempt < 2) {
+            await new Promise((r) => setTimeout(r, (retry + 1) * 1000));
+            continue;
+          }
+          failed++;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50)); // ~20 ta/soniya — Telegram limitidan past
+    }
+    broadcastRunning = false;
+    await bot.api
+      .sendMessage(
+        adminChat,
+        `✅ <b>Xabar yuborildi</b>\n\n📬 Yetkazildi: <b>${ok}</b>\n🚫 Yetib bormadi: <b>${failed}</b> (botni bloklagan yoki o‘chirgan foydalanuvchilar)`,
+        { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('👑 Admin panel', 'adm:home').danger() },
+      )
+      .catch(() => undefined);
+  })().catch((e) => {
+    broadcastRunning = false;
+    console.error('[Admin broadcast]', e);
+  });
+});
+
+// Admin kiritishlari: qidiruv matni va ommaviy xabar (boshqa message handlerlardan oldin)
+bot.on('message', async (ctx, next) => {
+  const tgId = ctx.from?.id;
+  if (!tgId || !isAdmin(tgId)) return next();
+  const s = getSession(tgId);
+  const text = ctx.message.text?.trim();
+  if (text?.startsWith('/')) return next();
+
+  if (s.step === 'await_admin_find') {
+    if (!text) return next();
+    s.step = 'idle';
+    const user = await findUserByAnyId(text);
+    if (!user) {
+      await ctx.reply('❌ Foydalanuvchi topilmadi. U avval botga /start yuborgan bo‘lishi kerak.', {
+        reply_markup: new InlineKeyboard().text('🔎 Qayta qidirish', 'adm:find').primary().text('👑 Admin panel', 'adm:home').danger(),
+      });
+      return;
+    }
+    await showAdminUserCard(ctx, user.id);
+    return;
+  }
+
+  if (s.step === 'await_admin_broadcast') {
+    s.step = 'idle';
+    s.adminBroadcast = { chatId: ctx.chat.id, messageId: ctx.message.message_id };
+    const count = (await listBroadcastTargets()).length;
+    await ctx.reply(`☝️ Yuqoridagi xabar <b>${count}</b> ta foydalanuvchiga yuboriladi. Tasdiqlaysizmi?`, {
+      parse_mode: 'HTML',
+      reply_markup: new InlineKeyboard()
+        .text('✅ Ha, yuborish', 'adm:bc:go')
+        .success()
+        .text('❌ Bekor qilish', 'adm:bc:no')
+        .danger(),
+    });
+    return;
+  }
+  return next();
+});
 
 bot.command('premium', async (ctx) => {
   await showPremiumInfo(ctx);
@@ -580,7 +930,7 @@ bot.on('message:successful_payment', async (ctx) => {
     `🎉 <b>To‘lov qabul qilindi! Rahmat!</b>\n\n` +
       `💎 Premium <b>${updated.premiumUntil ? formatDateUz(updated.premiumUntil) : '—'}</b> gacha faollashtirildi.\n` +
       `Endi istalgan logotip ostidagi <b>“🎟 Stiker / 😀 Emoji yasash”</b> tugmasini bosing.`,
-    { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() },
+    { parse_mode: 'HTML', reply_markup: mainMenuKeyboard(ctx.from?.id) },
   );
 });
 
@@ -703,6 +1053,10 @@ async function sendStickerSet(ctx: Context, logoId: string, border: StickerBorde
 
 bot.callbackQuery(/^prem:(info|buy)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
+  if (ctx.match[1] === 'buy' && isAdmin(ctx.from?.id)) {
+    await ctx.reply('👑 Siz administratorsiz — barcha Premium funksiyalar siz uchun bepul va muddatsiz. Stars to‘lash shart emas.');
+    return;
+  }
   if (ctx.match[1] === 'buy') await sendPremiumInvoice(ctx);
   else await showPremiumInfo(ctx);
 });
@@ -1336,12 +1690,12 @@ bot.on('message:text', async (ctx) => {
     if (ok) {
       await ctx.reply(
         `✅ <b>Hisoblar muvaffaqiyatli birlashtirildi!</b> Veb-saytdagi va botdagi logotiplaringiz endi bitta joyda saqlanadi.`,
-        { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() },
+        { parse_mode: 'HTML', reply_markup: mainMenuKeyboard(ctx.from?.id) },
       );
     } else {
       await ctx.reply(
         `❌ Kod topilmadi yoki muddati tugagan. Veb-saytning Profile sahifasidan yangi kod olib qayta urinib ko‘ring.`,
-        { reply_markup: mainMenuKeyboard() },
+        { reply_markup: mainMenuKeyboard(ctx.from?.id) },
       );
     }
     return;
@@ -1454,12 +1808,29 @@ bot.catch((err) => {
 
 async function start() {
   await ensureTemplatesSynced();
-  await bot.api.setMyCommands([
+  const publicCommands = [
     { command: 'start', description: 'Asosiy menyu va logotip yaratish' },
     { command: 'mylogos', description: 'Mening saqlangan logotiplarim' },
     { command: 'link', description: 'Veb-sayt hisobini ulash (/link KOD)' },
     { command: 'premium', description: '💎 Premium: Sticker Pack va Custom Emoji' },
-  ]);
+  ];
+  await bot.api.setMyCommands(publicCommands);
+  // Adminlar o‘z chatida qo‘shimcha buyruqlarni ko‘radi
+  for (const adminId of getAdminIds()) {
+    if (!/^\d+$/.test(adminId)) continue;
+    try {
+      await bot.api.setMyCommands(
+        [
+          ...publicCommands,
+          { command: 'admin', description: '👑 Admin panel' },
+          { command: 'id', description: '🆔 Mening Telegram ID im' },
+        ],
+        { scope: { type: 'chat', chat_id: Number(adminId) } },
+      );
+    } catch (e) {
+      console.warn('[Admin] buyruqlar o‘rnatilmadi:', adminId, (e as Error).message);
+    }
+  }
 
   process.once('SIGINT', () => bot.stop());
   process.once('SIGTERM', () => bot.stop());
