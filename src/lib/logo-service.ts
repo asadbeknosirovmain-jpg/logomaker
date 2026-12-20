@@ -7,6 +7,8 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
   generateLogos,
+  renderVariant,
+  resolvePaletteColors,
   HEX_RE,
   ICON_PREFERENCES,
   INDUSTRIES,
@@ -297,4 +299,64 @@ export async function claimLinkCodeForTelegram(codeRaw: string, telegramUserId: 
     }
   });
   return true;
+}
+
+export type RecolorChange =
+  | { type: 'palette'; paletteId: string }
+  | { type: 'custom'; primary: string; secondary: string }
+  | { type: 'swap' }
+  | { type: 'mode'; colorMode: 'solid' | 'gradient' | 'duo' };
+
+/**
+ * Mavjud logotipni xuddi shu shablon, ikonka va shrift bilan, lekin yangi ranglarda qayta chizadi.
+ * Asl logotip o‘zgarmaydi — natija yangi `Logo` yozuvi sifatida saqlanadi (foydalanuvchi ikkalasini ham saqlab qoladi).
+ */
+export async function recolorLogo(logoId: string, change: RecolorChange) {
+  const logo = await prisma.logo.findUnique({ where: { id: logoId } });
+  if (!logo) return null;
+  const payload = JSON.parse(logo.params) as StoredLogoPayload;
+  const input: LogoInput = { ...payload.input };
+  const variant = { ...payload.variant };
+
+  if (change.type === 'palette') {
+    const preset = PALETTES.find((p) => p.id === change.paletteId);
+    if (!preset) return null;
+    input.palette = preset.id;
+    input.primaryColor = preset.primary;
+    input.secondaryColor = preset.secondary;
+  } else if (change.type === 'custom') {
+    if (!HEX_RE.test(change.primary) || !HEX_RE.test(change.secondary)) return null;
+    input.palette = 'custom';
+    input.primaryColor = change.primary.toLowerCase();
+    input.secondaryColor = change.secondary.toLowerCase();
+  } else if (change.type === 'swap') {
+    const { primary, secondary } = resolvePaletteColors(input);
+    input.palette = 'custom';
+    input.primaryColor = secondary;
+    input.secondaryColor = primary;
+  } else {
+    variant.colorMode = change.colorMode;
+  }
+
+  const rendered = renderVariant(input, variant, 'path');
+  const newPayload: StoredLogoPayload = { input, variant };
+  return prisma.logo.create({
+    data: {
+      userId: logo.userId,
+      generationId: logo.generationId,
+      templateId: logo.templateId,
+      brandName: logo.brandName,
+      description: logo.description,
+      industry: logo.industry,
+      style: logo.style,
+      palette: input.palette,
+      primaryColor: input.primaryColor,
+      secondaryColor: input.secondaryColor,
+      params: JSON.stringify(newPayload),
+      svgData: rendered.svg,
+      width: rendered.width,
+      height: rendered.height,
+    },
+    include: { template: true },
+  });
 }

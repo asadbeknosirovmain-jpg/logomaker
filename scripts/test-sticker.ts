@@ -15,7 +15,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { generateLogos, renderVariant, type LogoInput } from '../src/lib/engine';
+import { generateLogos, renderStickerArt, renderVariant, type LogoInput } from '../src/lib/engine';
+import { createLogoGeneration, recolorLogo } from '../src/lib/logo-service';
 import { convertLogoToSvg, getStorageRoot, renderSvgToSquarePng, renderTransparentPngBuffer } from '../src/lib/export';
 import { grantPremium, isPremiumActive, recordStarsPayment } from '../src/lib/premium';
 import { prisma } from '../src/lib/prisma';
@@ -125,14 +126,14 @@ async function run() {
   }
   console.log('   ✔ PNG tiniq va to‘liq shaffof fonli.');
 
-  console.log('3) Telegram stiker 512×512 WEBP...');
+  console.log('3) Telegram stiker WEBP (bir tomoni 512 px)...');
   for (const border of ['none', 'white', 'neon'] as const) {
     for (const logo of batch.logos) {
       const webp = await renderStickerWebp(logo.svg, { border, neonColor: '#22d3ee' });
       const meta = await sharp(webp).metadata();
       assert.equal(meta.format, 'webp');
-      assert.equal(meta.width, 512);
-      assert.equal(meta.height, 512);
+      assert.equal(Math.max(meta.width!, meta.height!), 512, 'bir tomoni aniq 512 bo‘lishi kerak');
+      assert.ok(meta.width! <= 512 && meta.height! <= 512);
       assert.equal(meta.hasAlpha, true);
       assert.ok(webp.length <= STICKER_MAX_BYTES, `stiker > 512KB: ${webp.length}`);
       const { data } = await sharp(webp).raw().toBuffer({ resolveWithObject: true });
@@ -140,8 +141,24 @@ async function run() {
     }
     const sample = await renderStickerWebp(batch.logos[1].svg, { border, neonColor: '#22d3ee' });
     await fs.writeFile(path.join(out, `sticker-${border}.webp`), sample);
-    console.log(`   ✔ ${border}: 512×512, ${(sample.length / 1024).toFixed(1)} KB`);
+    const sm = await sharp(sample).metadata();
+    console.log(`   ✔ ${border}: ${sm.width}×${sm.height}, ${(sample.length / 1024).toFixed(1)} KB`);
   }
+  // Belgi (icon) va Badge stikerlari — barcha shablonlar uchun
+  for (const logo of batch.logos) {
+    for (const kind of ['icon', 'badge'] as const) {
+      const art = renderStickerArt(input, logo.params, kind);
+      assert.match(art, /^<svg /);
+      assert.doesNotMatch(art, /feGaussianBlur|<image/);
+      const webp = await renderStickerWebp(art, { border: 'white' });
+      const m = await sharp(webp).metadata();
+      assert.equal(Math.max(m.width!, m.height!), 512);
+      assert.ok(webp.length <= STICKER_MAX_BYTES);
+    }
+  }
+  await fs.writeFile(path.join(out, 'sticker-icon.webp'), await renderStickerWebp(renderStickerArt(input, batch.logos[1].params, 'icon'), { border: 'white' }));
+  await fs.writeFile(path.join(out, 'sticker-badge.webp'), await renderStickerWebp(renderStickerArt(input, batch.logos[1].params, 'badge'), { border: 'white' }));
+  console.log('   ✔ Belgi va Badge stikerlari barcha variantlar uchun tayyor.');
   // Kontur logotipdan TASHQARIDA yangi ko‘rinadigan piksellar qo‘shishi kerak
   const countVisible = async (buf: Buffer) => {
     const px = await sharp(buf).ensureAlpha().raw().toBuffer();
@@ -162,7 +179,7 @@ async function run() {
   assert.ok(whitePx > visNone * 0.1, `oq kontur piksellari kam: ${whitePx}`);
 
   console.log('4) Custom Emoji 100×100 WEBP...');
-  const emoji = await renderCustomEmojiWebp(batch.logos[2].svg);
+  const emoji = await renderCustomEmojiWebp(renderStickerArt(input, batch.logos[1].params, 'icon'));
   const em = await sharp(emoji).metadata();
   assert.equal(em.format, 'webp');
   assert.equal(em.width, 100);
@@ -224,6 +241,25 @@ async function run() {
     assert.equal(p1.premiumUntil!.getTime(), p2.premiumUntil!.getTime());
     assert.equal(await prisma.payment.count({ where: { userId: tmpUser.id } }), 1);
     console.log('   ✔ Premium berish, uzaytirish va idempotent Stars to‘lovi ishlaydi.');
+
+    console.log('7) Logotip rangini o‘zgartirish...');
+    const gen = await createLogoGeneration({ userId: tmpUser.id, source: 'telegram', rawInput: { ...input, count: 4 } });
+    const orig = gen.logos[0];
+    const red = await recolorLogo(orig.id, { type: 'palette', paletteId: 'red' });
+    assert.ok(red && red.id !== orig.id, 'yangi logo yozuvi yaratilishi kerak');
+    assert.equal(red!.primaryColor, '#dc2626');
+    assert.equal(red!.templateId, orig.templateId, 'shablon o‘zgarmasligi kerak');
+    assert.ok(red!.svgData.includes('#dc2626') && !red!.svgData.includes('#7c3aed'), 'SVG yangi rangda chizilishi kerak');
+    const custom = await recolorLogo(orig.id, { type: 'custom', primary: '#E11D48', secondary: '#f59e0b' });
+    assert.equal(custom!.primaryColor, '#e11d48');
+    const swapped = await recolorLogo(red!.id, { type: 'swap' });
+    assert.equal(swapped!.primaryColor, '#f97316');
+    const solid = await recolorLogo(orig.id, { type: 'mode', colorMode: 'solid' });
+    assert.ok(solid);
+    assert.equal(await recolorLogo(orig.id, { type: 'custom', primary: 'qizil', secondary: '#000000' }), null);
+    assert.ok((await prisma.logo.findUnique({ where: { id: orig.id } }))!.svgData === orig.svgData, 'asl logo o‘zgarmasligi kerak');
+    await fs.writeFile(path.join(out, 'recolor-red.png'), await renderTransparentPngBuffer(red!.svgData, 1024));
+    console.log('   ✔ Palitra, HEX, almashtirish va gradient/bir rang rejimlari ishlaydi; asl logo saqlanadi.');
   } finally {
     await prisma.user.delete({ where: { id: tmpUser.id } });
     await prisma.$disconnect();

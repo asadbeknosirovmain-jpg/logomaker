@@ -1,7 +1,7 @@
 /**
  * Telegram Sticker & Custom Emoji formatlash.
  *
- * - Oddiy stiker: 512×512 px, shaffof fonli `.webp`, hajmi <= 512 KB,
+ * - Oddiy stiker: bir tomoni 512 px (ikkinchisi <= 512), shaffof fonli `.webp`, hajmi <= 512 KB,
  *   ixtiyoriy oq yoki neon kontur (sticker border).
  * - Custom Emoji: 100×100 px, shaffof fonli `.webp`.
  *
@@ -60,14 +60,13 @@ function solidLayer(mask: Buffer, size: number, rgb: { r: number; g: number; b: 
   return out;
 }
 
-async function encodeWebp(rgba: Buffer, size: number, maxBytes: number): Promise<Buffer> {
+async function encodeWebp(rgba: Buffer, width: number, height: number, maxBytes: number): Promise<Buffer> {
+  const raw = { width, height, channels: 4 as const };
   // Avval lossless, keyin hajm limitiga sig‘guncha sifatni pasaytiramiz
-  let out = await sharp(rgba, { raw: { width: size, height: size, channels: 4 } })
-    .webp({ lossless: true, effort: 6 })
-    .toBuffer();
+  let out = await sharp(rgba, { raw }).webp({ lossless: true, effort: 6 }).toBuffer();
   for (const quality of [95, 90, 82, 74, 64, 50]) {
     if (out.length <= maxBytes) break;
-    out = await sharp(rgba, { raw: { width: size, height: size, channels: 4 } })
+    out = await sharp(rgba, { raw })
       .webp({ quality, alphaQuality: 100, effort: 6, smartSubsample: true })
       .toBuffer();
   }
@@ -77,39 +76,75 @@ async function encodeWebp(rgba: Buffer, size: number, maxBytes: number): Promise
   return out;
 }
 
-/** Logotip SVG dan 512×512 shaffof `.webp` stiker yasaydi (<= 512 KB). */
+/**
+ * Bo‘sh chetlarni kesib, Telegram qoidasiga moslaydi: bir tomoni aniq 512 px, ikkinchisi <= 512.
+ * Keng logotiplar shu tufayli 512×512 kvadratdagidan ancha katta ko‘rinadi. Resize yo‘q — faqat crop/pad.
+ */
+async function fitTelegramCanvas(rgba: Buffer, size: number): Promise<{ data: Buffer; width: number; height: number }> {
+  const raw = { width: size, height: size, channels: 4 as const };
+  let trimmed: { data: Buffer; info: sharp.OutputInfo };
+  try {
+    trimmed = await sharp(rgba, { raw }).trim({ threshold: 0 }).raw().toBuffer({ resolveWithObject: true });
+  } catch {
+    return { data: rgba, width: size, height: size };
+  }
+  const w = trimmed.info.width;
+  const h = trimmed.info.height;
+  const pad = 6;
+  const wide = w >= h;
+  const W = wide ? size : Math.min(size, w + pad * 2);
+  const H = wide ? Math.min(size, h + pad * 2) : size;
+  const left = Math.floor((W - w) / 2);
+  const top = Math.floor((H - h) / 2);
+  const data = await sharp(trimmed.data, { raw: { width: w, height: h, channels: 4 } })
+    .extend({ left, right: W - w - left, top, bottom: H - h - top, background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .raw()
+    .toBuffer();
+  return { data, width: W, height: H };
+}
+
+/**
+ * Logotip (yoki stiker art) SVG dan Telegram stiker yasaydi: shaffof `.webp`,
+ * bir tomoni 512 px, <= 512 KB. Oq konturda — klassik "die-cut" ko‘rinish va yengil soya.
+ */
 export async function renderStickerWebp(svg: string, opts: StickerOptions = {}): Promise<Buffer> {
   const border = opts.border ?? 'none';
   const size = STICKER_SIZE;
-  // Kontur uchun chetda joy qoldiramiz
-  const margin = border === 'none' ? 0.03 : border === 'white' ? 0.06 : 0.09;
+  // Kontur/soya uchun chetda minimal joy qoldiramiz
+  const margin = border === 'none' ? 0.01 : border === 'white' ? 0.05 : 0.07;
   const logoPng = await renderSvgToSquarePng(svg, { size, margin });
-
-  if (border === 'none') {
-    const raw = await sharp(logoPng).ensureAlpha().raw().toBuffer();
-    return encodeWebp(raw, size, STICKER_MAX_BYTES);
-  }
-
-  const alpha = await sharp(logoPng).ensureAlpha().extractChannel(3).raw().toBuffer();
-  const layers: { input: Buffer; raw: { width: number; height: number; channels: 4 } }[] = [];
   const rawMeta = { width: size, height: size, channels: 4 as const };
+  const layers: { input: Buffer; raw: typeof rawMeta; left?: number; top?: number }[] = [];
 
-  if (border === 'white') {
-    const mask = await dilatedMask(alpha, size, 12);
-    layers.push({ input: solidLayer(mask, size, { r: 255, g: 255, b: 255 }), raw: rawMeta });
-  } else {
-    const rgb = hexToRgb(opts.neonColor || '#22d3ee');
-    const ring = await dilatedMask(alpha, size, 10);
-    // Neon nur (glow) — faqat kontur atrofida, logotipning o‘zi tiniq qoladi
-    const glow = await sharp(ring, { raw: { width: size, height: size, channels: 1 } })
-      .blur(9)
-      .extractChannel(0)
-      .raw()
-      .toBuffer();
-    layers.push({ input: solidLayer(glow, size, rgb, 0.9), raw: rawMeta });
-    layers.push({ input: solidLayer(ring, size, rgb), raw: rawMeta });
-    const inner = await dilatedMask(alpha, size, 5);
-    layers.push({ input: solidLayer(inner, size, { r: 255, g: 255, b: 255 }), raw: rawMeta });
+  if (border !== 'none') {
+    const alpha = await sharp(logoPng).ensureAlpha().extractChannel(3).raw().toBuffer();
+    if (border === 'white') {
+      const mask = await dilatedMask(alpha, size, 14);
+      // Yumshoq soya — stiker fon ustida "ko‘tarilib" turadi
+      const shadow = await sharp(mask, { raw: { width: size, height: size, channels: 1 } })
+        .blur(5)
+        .extractChannel(0)
+        .raw()
+        .toBuffer();
+      const shifted = Buffer.alloc(size * size);
+      const dy = 4;
+      shadow.copy(shifted, dy * size, 0, size * (size - dy));
+      layers.push({ input: solidLayer(shifted, size, { r: 15, g: 23, b: 42 }, 0.35), raw: rawMeta });
+      layers.push({ input: solidLayer(mask, size, { r: 255, g: 255, b: 255 }), raw: rawMeta });
+    } else {
+      const rgb = hexToRgb(opts.neonColor || '#22d3ee');
+      const ring = await dilatedMask(alpha, size, 12);
+      // Neon nur (glow) — faqat kontur atrofida, logotipning o‘zi tiniq qoladi
+      const glow = await sharp(ring, { raw: { width: size, height: size, channels: 1 } })
+        .blur(10)
+        .extractChannel(0)
+        .raw()
+        .toBuffer();
+      layers.push({ input: solidLayer(glow, size, rgb, 0.95), raw: rawMeta });
+      layers.push({ input: solidLayer(ring, size, rgb), raw: rawMeta });
+      const inner = await dilatedMask(alpha, size, 6);
+      layers.push({ input: solidLayer(inner, size, { r: 255, g: 255, b: 255 }), raw: rawMeta });
+    }
   }
 
   const composed = await sharp({
@@ -119,13 +154,14 @@ export async function renderStickerWebp(svg: string, opts: StickerOptions = {}):
     .raw()
     .toBuffer();
 
-  return encodeWebp(composed, size, STICKER_MAX_BYTES);
+  const fitted = await fitTelegramCanvas(composed, size);
+  return encodeWebp(fitted.data, fitted.width, fitted.height, STICKER_MAX_BYTES);
 }
 
-/** Logotip SVG dan 100×100 shaffof `.webp` Custom Emoji yasaydi. */
+/** SVG (afzali — faqat belgi/ikonka art) dan 100×100 shaffof `.webp` Custom Emoji yasaydi. */
 export async function renderCustomEmojiWebp(svg: string): Promise<Buffer> {
   // To‘g‘ridan-to‘g‘ri 100×100 da vektor rasterizatsiya — resize yo‘q, chetlar tiniq
-  const png = await renderSvgToSquarePng(svg, { size: EMOJI_SIZE, margin: 0.02 });
+  const png = await renderSvgToSquarePng(svg, { size: EMOJI_SIZE, margin: 0.03 });
   const raw = await sharp(png).ensureAlpha().raw().toBuffer();
-  return encodeWebp(raw, EMOJI_SIZE, EMOJI_MAX_BYTES);
+  return encodeWebp(raw, EMOJI_SIZE, EMOJI_SIZE, EMOJI_MAX_BYTES);
 }

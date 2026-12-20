@@ -279,13 +279,8 @@ function selectTemplates(input: LogoInput, count: number, rng: () => number): Lo
   return chosen;
 }
 
-export function renderVariant(
-  input: LogoInput,
-  params: VariantParams,
-  textMode: TextMode = 'path',
-): { svg: string; width: number; height: number; templateName: string } {
-  const template = TEMPLATES_BY_ID.get(params.templateId) || TEMPLATES[0];
-  const icon = ICONS_BY_ID.get(params.iconId) || ALL_ICONS[0];
+/** Shablon va stiker render uchun umumiy RenderContext quradi. */
+function buildRenderContext(input: LogoInput, params: VariantParams, textMode: TextMode, icon: IconDef): RenderContext {
   const { primary, secondary } = resolvePaletteColors(input);
   const colors = buildColors(primary, secondary);
   const text = createTextEngine(textMode);
@@ -308,7 +303,7 @@ export function renderVariant(
   const cleanName = input.brandName.trim().replace(/\s+/g, ' ');
   const display = params.font.caps ? cleanName.toUpperCase() : cleanName;
 
-  const ctx: RenderContext = {
+  return {
     input,
     name: cleanName,
     display,
@@ -327,6 +322,18 @@ export function renderVariant(
     markFill,
     year: new Date().getFullYear(),
   };
+}
+
+export function renderVariant(
+  input: LogoInput,
+  params: VariantParams,
+  textMode: TextMode = 'path',
+): { svg: string; width: number; height: number; templateName: string } {
+  const template = TEMPLATES_BY_ID.get(params.templateId) || TEMPLATES[0];
+  const icon = ICONS_BY_ID.get(params.iconId) || ALL_ICONS[0];
+  const ctx = buildRenderContext(input, params, textMode, icon);
+  const defs = ctx.defs;
+  const cleanName = ctx.name;
 
   const { width, height, body } = template.render(ctx);
   const defsXml = defs.length ? `<defs>${defs.join('')}</defs>` : '';
@@ -410,4 +417,69 @@ export function generateLogos(
   });
 
   return { logos, seed: baseSeed, normalizedInput: input };
+}
+
+export type StickerArtKind = 'icon' | 'badge';
+
+/**
+ * Stiker uchun maxsus vektor art:
+ * - `icon`  — faqat belgi (ikonka/monogramma), katta va aniq — Custom Emoji uchun ham ideal.
+ * - `badge` — brend gradientli doira ichida oq belgi + brend nomi (dumaloq "sticker badge").
+ * Matnli shablonlar (iconMode: none) uchun belgi o‘rniga monogramma ishlatiladi.
+ */
+export function renderStickerArt(input: LogoInput, params: VariantParams, kind: StickerArtKind): string {
+  const template = TEMPLATES_BY_ID.get(params.templateId) || TEMPLATES[0];
+  const icon =
+    template.iconMode === 'icon' ? ICONS_BY_ID.get(params.iconId) || ALL_ICONS[0] : MONOGRAM_ICON;
+  const ctx = buildRenderContext(input, params, 'path', icon);
+  const { colors } = ctx;
+  const head = (w: number, h: number) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" fill="none" shape-rendering="geometricPrecision" text-rendering="geometricPrecision">` +
+    `<title>${escapeXml(ctx.name)} — ${kind === 'icon' ? 'Icon' : 'Badge'} sticker</title>`;
+
+  if (kind === 'icon') {
+    const body = icon.draw(
+      { p: ctx.markFill, s: colors.secondary, a: colors.accent, d: '#111827', on: colors.onPrimary },
+      ctx,
+    );
+    const defsXml = ctx.defs.length ? `<defs>${ctx.defs.join('')}</defs>` : '';
+    return `${head(100, 100)}${defsXml}${body}</svg>`;
+  }
+
+  // Badge: 512×512
+  const gid = ctx.id('badge');
+  const bw = input.palette === 'bw';
+  ctx.defs.push(
+    `<linearGradient id="${gid}" x1="0%" y1="0%" x2="100%" y2="100%">` +
+      `<stop offset="0%" stop-color="${colors.primary}"/>` +
+      `<stop offset="100%" stop-color="${bw ? mix(colors.primary, '#ffffff', 0.25) : colors.secondary}"/>` +
+      `</linearGradient>`,
+  );
+  const white = '#ffffff';
+  const iconSvg = icon.draw(
+    {
+      p: white,
+      s: mix(colors.secondary, white, 0.55),
+      a: mix(colors.accent, white, 0.45),
+      d: '#111827',
+      on: colors.primary,
+    },
+    ctx,
+  );
+  const name = ctx.display;
+  const size = ctx.text.fit(name, ctx.font, 60, 320, 0.02, 22);
+  const cap = ctx.text.capHeight(ctx.font);
+  const nameSvg = ctx.text.draw(name, 256, 352 + (cap * size) / 2, {
+    font: ctx.font,
+    size,
+    fill: white,
+    anchor: 'middle',
+    spacing: 0.02,
+  });
+  const body =
+    `<circle cx="256" cy="256" r="246" fill="url(#${gid})"/>` +
+    `<circle cx="256" cy="256" r="226" fill="none" stroke="${white}" stroke-opacity="0.35" stroke-width="5"/>` +
+    `<g transform="translate(166 92) scale(1.8)">${iconSvg}</g>` +
+    nameSvg;
+  return `${head(512, 512)}<defs>${ctx.defs.join('')}</defs>${body}</svg>`;
 }

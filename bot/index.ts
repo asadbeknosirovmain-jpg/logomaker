@@ -5,7 +5,7 @@
  * generation engine, Sharp transparent PNG exporter, and SVG vector converter.
  */
 import 'dotenv/config';
-import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, InputMediaBuilder, type Context } from 'grammy';
 import sharp from 'sharp';
 import {
   HEX_RE,
@@ -46,6 +46,8 @@ import {
   getConvertedLogoSvg,
   getOrCreateTelegramUser,
   getOrRenderLogoPng,
+  recolorLogo,
+  type RecolorChange,
 } from '../src/lib/logo-service';
 import { prisma } from '../src/lib/prisma';
 
@@ -69,7 +71,8 @@ type WizardStep =
   | 'await_desc'
   | 'await_custom_colors'
   | 'await_link_code'
-  | 'await_anim_sticker';
+  | 'await_anim_sticker'
+  | 'await_recolor_hex';
 
 /** Bot username (paket nomi `_by_<bot>` uchun). start() da getMe orqali aniqlanadi. */
 let BOT_USERNAME = (process.env.BOT_USERNAME || 'Logotipyasashbot').replace(/^@/, '');
@@ -183,7 +186,8 @@ function logoActionKeyboard(logoId: string, isFavorite: boolean) {
     .text('✒️ SVG formatga o‘girish', `dl:svg:${logoId}`)
     .text('💎 HD PNG (2048px)', `dl:png:${logoId}:2048`)
     .row()
-    .text('🎟 Stiker / 😀 Emoji yasash', `stk:m:${logoId}`)
+    .text('🎨 Rangni o‘zgartirish', `clr:m:${logoId}`)
+    .text('🎟 Stiker / 😀 Emoji', `stk:m:${logoId}`)
     .row()
     .text(isFavorite ? '❤️ Sevimlilarda' : '🤍 Sevimlilarga saqlash', `fav:${logoId}`);
 
@@ -328,6 +332,12 @@ async function runTelegramGeneration(ctx: Context, draft: DraftSession) {
 }
 
 const bot = new Bot(BOT_TOKEN);
+bot.api.config.use((prev, method, payload, signal) => {
+  if ((method === 'sendMessage' || method === 'editMessageText') && payload && !('link_preview_options' in payload)) {
+    Object.assign(payload, { link_preview_options: { is_disabled: true } });
+  }
+  return prev(method, payload, signal);
+});
 
 // ───────────────────────────── COMMANDS ─────────────────────────────
 bot.command('start', async (ctx) => {
@@ -521,17 +531,35 @@ bot.on('message:successful_payment', async (ctx) => {
 // ───────────────────────────── STICKER & CUSTOM EMOJI ─────────────────────────────
 const lastStickerLogo = new Map<number, string>();
 
-function stickerMenuKeyboard(logoId: string) {
+type StickerSetKind = 'sticker' | 'icon' | 'badge';
+const STICKER_SET: { kind: StickerSetKind; code: string; label: string; emoji: string }[] = [
+  { kind: 'sticker', code: 'l', label: 'Logo', emoji: '🎨' },
+  { kind: 'icon', code: 'i', label: 'Belgi', emoji: '⭐' },
+  { kind: 'badge', code: 'b', label: 'Badge', emoji: '🏷' },
+];
+const borderCode = (b: StickerBorder) => (b === 'white' ? 'w' : b === 'neon' ? 'g' : 'n');
+
+function borderLabel(b: StickerBorder) {
+  return b === 'white' ? 'oq kontur' : b === 'neon' ? 'neon kontur' : 'kontursiz';
+}
+
+function stickerMenuKeyboard(logoId: string, border: StickerBorder) {
+  const b = borderCode(border);
+  const mark = (x: StickerBorder) => (x === border ? '✅ ' : '');
   const kb = new InlineKeyboard()
-    .text('🖼 Kontursiz', `stk:f:${logoId}:n`)
-    .text('⚪ Oq kontur', `stk:f:${logoId}:w`)
-    .text('💠 Neon 💎', `stk:f:${logoId}:g`)
+    .text(`${mark('white')}⚪ Oq kontur`, `stk:s:${logoId}:w`)
+    .text(`${mark('neon')}💠 Neon 💎`, `stk:s:${logoId}:g`)
+    .text(`${mark('none')}▫️ Kontursiz`, `stk:s:${logoId}:n`)
     .row()
-    .text('📦 Paketimga qo‘shish (oq) 💎', `stk:p:${logoId}:w`)
+    .text('📦 Hammasini paketimga qo‘shish 💎', `stk:p:${logoId}:a:${b}`)
     .row()
-    .text('📦 Paketimga qo‘shish (neon) 💎', `stk:p:${logoId}:g`)
+    .text('📦 Logo', `stk:p:${logoId}:l:${b}`)
+    .text('📦 Belgi', `stk:p:${logoId}:i:${b}`)
+    .text('📦 Badge', `stk:p:${logoId}:b:${b}`)
     .row()
     .text('😀 Custom Emoji yasash 💎', `stk:e:${logoId}`)
+    .row()
+    .text('📥 .webp fayllarni yuklab olish', `stk:d:${logoId}:${b}`)
     .row()
     .text('🎞 Animatsiyali stiker (.webm/.tgs) 💎', `stk:a:${logoId}`)
     .row();
@@ -542,44 +570,72 @@ function stickerMenuKeyboard(logoId: string) {
   return kb;
 }
 
-function borderLabel(b: StickerBorder) {
-  return b === 'white' ? 'oq kontur' : b === 'neon' ? 'neon kontur' : 'kontursiz';
+function packErrorText(err: unknown, kind: PackKind) {
+  const e = err instanceof StickerPackError ? err : new StickerPackError('UNKNOWN', String(err));
+  console.error('[Sticker pack error]', e.code, e.message);
+  return e.code === 'PACK_FULL'
+    ? `📦 Paketingiz to‘lgan (maksimum ${PACK_LIMITS[kind]} ta). Eski stikerlarni @Stickers boti orqali o‘chirib, qayta urinib ko‘ring.`
+    : e.code === 'NOT_STARTED'
+      ? '⚠️ Stiker yuklash uchun bot bilan shaxsiy chatda /start bosilgan bo‘lishi kerak.'
+      : e.code === 'EMOJI_NOT_ALLOWED'
+        ? '⚠️ Telegram hozircha bu bot uchun Custom Emoji paket yaratishga ruxsat bermadi. Keyinroq urinib ko‘ring.'
+        : '❌ Stikerni paketga qo‘shib bo‘lmadi. Birozdan so‘ng qayta urinib ko‘ring.';
+}
+
+/** Bir yoki bir nechta faylni foydalanuvchi paketiga qo‘shadi va bitta yakuniy xabar yuboradi. */
+async function addAssetsToPack(
+  ctx: Context,
+  kind: PackKind,
+  items: { file: Buffer; fileName: string; format: StickerFormat; emoji: string }[],
+) {
+  const user = await ensureDbUser(ctx);
+  let last: { name: string; url: string; created: boolean } | null = null;
+  let added = 0;
+  for (const item of items) {
+    try {
+      last = await addToUserPack({ api: ctx.api, botUsername: BOT_USERNAME, user, kind, ...item });
+      added++;
+    } catch (err) {
+      await ctx.reply(packErrorText(err, kind));
+      break;
+    }
+  }
+  if (!last) return;
+  const what = kind === 'emoji' ? 'Custom Emoji paketingizga' : 'stiker paketingizga';
+  await ctx.reply(
+    `✅ <b>${added} ta</b> ${added > 1 ? 'stiker' : kind === 'emoji' ? 'emoji' : 'stiker'} ${what} qo‘shildi!` +
+      `${last.created ? '\n🆕 Yangi paket yaratildi.' : ''}\n\n📛 Paket: <code>${last.name}</code>` +
+      (kind === 'emoji' ? `\n\nℹ️ <i>Custom Emoji’lardan xabarlarda foydalanish uchun Telegram Premium kerak.</i>` : ''),
+    {
+      parse_mode: 'HTML',
+      reply_markup: new InlineKeyboard().url(kind === 'emoji' ? '😀 Emoji paketni ochish' : '📦 Paketni ochish', last.url),
+    },
+  );
 }
 
 async function addAssetToPack(ctx: Context, kind: PackKind, file: Buffer, fileName: string, format: StickerFormat) {
-  const user = await ensureDbUser(ctx);
-  try {
-    const res = await addToUserPack({
-      api: ctx.api,
-      botUsername: BOT_USERNAME,
-      user,
-      kind,
-      file,
-      fileName,
-      format,
-      emoji: kind === 'emoji' ? '⭐' : '🎨',
-    });
-    const what = kind === 'emoji' ? 'Custom Emoji paketingizga' : 'Stiker paketingizga';
-    const kb = new InlineKeyboard().url(kind === 'emoji' ? '😀 Emoji paketni ochish' : '📦 Paketni ochish', res.url);
-    await ctx.reply(
-      `✅ Logotip ${what} qo‘shildi!${res.created ? '\n🆕 Yangi paket yaratildi.' : ''}\n\n` +
-        `📛 Paket: <code>${res.name}</code>` +
-        (kind === 'emoji' ? `\n\nℹ️ <i>Custom Emoji’lardan xabarlarda foydalanish uchun Telegram Premium kerak.</i>` : ''),
-      { parse_mode: 'HTML', reply_markup: kb },
-    );
-  } catch (err) {
-    const e = err instanceof StickerPackError ? err : new StickerPackError('UNKNOWN', String(err));
-    console.error('[Sticker pack error]', e.code, e.message);
-    const msg =
-      e.code === 'PACK_FULL'
-        ? `📦 Paketingiz to‘lgan (maksimum ${PACK_LIMITS[kind]} ta). Eski stikerlarni @Stickers boti orqali o‘chirib, qayta urinib ko‘ring.`
-        : e.code === 'NOT_STARTED'
-          ? '⚠️ Stiker yuklash uchun bot bilan shaxsiy chatda /start bosilgan bo‘lishi kerak.'
-          : e.code === 'EMOJI_NOT_ALLOWED'
-            ? '⚠️ Telegram hozircha bu bot uchun Custom Emoji paket yaratishga ruxsat bermadi. Keyinroq urinib ko‘ring yoki adminga murojaat qiling.'
-            : '❌ Stikerni paketga qo‘shib bo‘lmadi. Birozdan so‘ng qayta urinib ko‘ring.';
-    await ctx.reply(msg);
+  await addAssetsToPack(ctx, kind, [{ file, fileName, format, emoji: kind === 'emoji' ? '⭐' : '🎨' }]);
+}
+
+/** Logotipdan 3 xil haqiqiy Telegram stiker (Logo, Belgi, Badge) yuboradi va boshqaruv tugmalarini ko‘rsatadi. */
+async function sendStickerSet(ctx: Context, logoId: string, border: StickerBorder) {
+  await ctx.replyWithChatAction('choose_sticker').catch(() => undefined);
+  const logo = await prisma.logo.findUnique({ where: { id: logoId } });
+  if (!logo) {
+    await ctx.reply('❌ Logotip topilmadi.');
+    return;
   }
+  for (const item of STICKER_SET) {
+    const asset = await getLogoStickerAsset(logoId, item.kind, border);
+    if (asset) await ctx.replyWithSticker(new InputFile(asset.buffer, `${item.kind}.webp`), { emoji: item.emoji });
+  }
+  const user = await ensureDbUser(ctx);
+  await ctx.reply(
+    `🎟 <b>${escapeHtml(logo.brandName)}</b> — 3 xil stiker tayyor (${borderLabel(border)})!\n\n` +
+      `🎨 <b>Logo</b> — to‘liq logotip\n⭐ <b>Belgi</b> — faqat ikonka, katta va aniq\n🏷 <b>Badge</b> — brend ranglaridagi dumaloq stiker\n\n` +
+      `Kontur turini almashtiring yoki stikerlarni o‘z paketingizga qo‘shing 👇\n\n${premiumStatusText(user)}`,
+    { parse_mode: 'HTML', reply_markup: stickerMenuKeyboard(logoId, border) },
+  );
 }
 
 bot.callbackQuery(/^prem:(info|buy)$/, async (ctx) => {
@@ -588,50 +644,74 @@ bot.callbackQuery(/^prem:(info|buy)$/, async (ctx) => {
   else await showPremiumInfo(ctx);
 });
 
+// Stiker menyusi: darhol oq konturli 3 ta stiker
 bot.callbackQuery(/^stk:m:(.+)$/, async (ctx) => {
-  await ctx.answerCallbackQuery();
-  const logoId = ctx.match[1];
-  const user = await ensureDbUser(ctx);
-  await ctx.reply(
-    `🎟 <b>Stiker va Custom Emoji</b>\n\n` +
-      `• <b>Stiker fayli</b> — 512×512 px, shaffof fonli .webp (bepul)\n` +
-      `• <b>📦 Paketga qo‘shish</b> — shaxsiy stiker paketingizga avtomatik qo‘shiladi 💎\n` +
-      `• <b>😀 Custom Emoji</b> — 100×100 px emoji paket 💎\n\n` +
-      `${premiumStatusText(user)}\n\nKontur turini tanlang 👇`,
-    { parse_mode: 'HTML', reply_markup: stickerMenuKeyboard(logoId) },
-  );
+  await ctx.answerCallbackQuery('Stikerlar tayyorlanmoqda...');
+  await sendStickerSet(ctx, ctx.match[1], 'white');
 });
 
-// Stiker faylini yuborish (bepul)
-bot.callbackQuery(/^stk:f:(.+):([nwg])$/, async (ctx) => {
+// Kontur turini almashtirish (neon — Premium)
+bot.callbackQuery(/^stk:s:(.+):([nwg])$/, async (ctx) => {
   const [, logoId, b] = ctx.match;
   const border = parseBorder(b);
   if (border === 'neon') {
     await ctx.answerCallbackQuery();
     if (!(await requirePremium(ctx))) return;
   } else {
-    await ctx.answerCallbackQuery('Stiker tayyorlanmoqda...');
+    await ctx.answerCallbackQuery('Stikerlar tayyorlanmoqda...');
   }
-  const asset = await getLogoStickerAsset(logoId, 'sticker', border);
-  if (!asset) {
+  await sendStickerSet(ctx, logoId, border);
+});
+
+// Eski xabarlardagi tugmalar uchun moslik (stk:f:<id>:<b>)
+bot.callbackQuery(/^stk:f:(.+):([nwg])$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Stikerlar tayyorlanmoqda...');
+  const border = parseBorder(ctx.match[2]);
+  await sendStickerSet(ctx, ctx.match[1], border === 'neon' ? 'white' : border);
+});
+
+// .webp fayllarni hujjat sifatida yuklab olish (bepul)
+bot.callbackQuery(/^stk:d:(.+):([nwg])$/, async (ctx) => {
+  const [, logoId, b] = ctx.match;
+  const border = parseBorder(b);
+  await ctx.answerCallbackQuery('Fayllar tayyorlanmoqda...');
+  if (border === 'neon' && !(await requirePremium(ctx))) return;
+  for (const item of STICKER_SET) {
+    const asset = await getLogoStickerAsset(logoId, item.kind, border);
+    if (!asset) continue;
+    const meta = await sharp(asset.buffer).metadata();
+    const base = sanitizeFilename(asset.logo.brandName);
+    await ctx.replyWithDocument(new InputFile(asset.buffer, `${base}-${item.kind}-sticker.webp`), {
+      caption: `${item.emoji} <b>${item.label}</b> stiker · ${meta.width}×${meta.height} px · ${(asset.buffer.length / 1024).toFixed(1)} KB`,
+      parse_mode: 'HTML',
+    });
+  }
+});
+
+// Shaxsiy stiker paketiga qo‘shish (Premium): l/i/b — bittasi, a — hammasi
+bot.callbackQuery(/^stk:p:(.+):([liba]):([nwg])$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  if (!(await requirePremium(ctx))) return;
+  const [, logoId, which, b] = ctx.match;
+  const border = parseBorder(b);
+  const chosen = which === 'a' ? STICKER_SET : STICKER_SET.filter((x) => x.code === which);
+  const items = [];
+  for (const item of chosen) {
+    const asset = await getLogoStickerAsset(logoId, item.kind, border);
+    if (asset) items.push({ file: asset.buffer, fileName: `${item.kind}.webp`, format: 'static' as const, emoji: item.emoji });
+  }
+  if (!items.length) {
     await ctx.reply('❌ Logotip topilmadi.');
     return;
   }
-  const base = sanitizeFilename(asset.logo.brandName);
-  await ctx.replyWithDocument(new InputFile(asset.buffer, `${base}-sticker-512.webp`), {
-    caption:
-      `🎟 <b>${escapeHtml(asset.logo.brandName)}</b> — stiker (${borderLabel(border)})\n` +
-      `📐 512×512 px · shaffof fon · ${(asset.buffer.length / 1024).toFixed(1)} KB`,
-    parse_mode: 'HTML',
-  });
+  await addAssetsToPack(ctx, 'sticker', items);
 });
 
-// Shaxsiy stiker paketiga qo‘shish (Premium)
-bot.callbackQuery(/^stk:p:(.+):([nwg])$/, async (ctx) => {
+// Eski xabarlardagi "Paketga qo‘shish" tugmasi uchun moslik
+bot.callbackQuery(/^stk:p:([^:]+):([nwg])$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   if (!(await requirePremium(ctx))) return;
-  const [, logoId, b] = ctx.match;
-  const asset = await getLogoStickerAsset(logoId, 'sticker', parseBorder(b));
+  const asset = await getLogoStickerAsset(ctx.match[1], 'sticker', parseBorder(ctx.match[2]));
   if (!asset) {
     await ctx.reply('❌ Logotip topilmadi.');
     return;
@@ -639,7 +719,7 @@ bot.callbackQuery(/^stk:p:(.+):([nwg])$/, async (ctx) => {
   await addAssetToPack(ctx, 'sticker', asset.buffer, 'sticker.webp', 'static');
 });
 
-// Custom Emoji (Premium)
+// Custom Emoji (Premium) — faqat belgi, 100×100
 bot.callbackQuery(/^stk:e:(.+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   if (!(await requirePremium(ctx))) return;
@@ -682,6 +762,117 @@ bot.callbackQuery(/^stk:x:(.+)$/, async (ctx) => {
   } catch (err) {
     console.error('[Sticker webhook error]', err);
     await ctx.reply('❌ Tashqi servisga ulanib bo‘lmadi.');
+  }
+});
+
+// ───────────────────────────── RANGNI O‘ZGARTIRISH ─────────────────────────────
+const recolorTarget = new Map<number, string>();
+
+function logoCaption(logo: { brandName: string; style: string; palette: string; primaryColor: string; secondaryColor: string; template: { name: string } }, title?: string) {
+  return (
+    `${title ?? '🎨'} <b>${escapeHtml(logo.brandName)}</b>\n` +
+    `📐 Shablon: <i>${escapeHtml(logo.template.name)}</i>\n` +
+    `🎭 Uslub: ${uzStyle(logo.style)} | Rang: ${uzPalette(logo.palette)} <code>${logo.primaryColor}</code> · <code>${logo.secondaryColor}</code>`
+  );
+}
+
+function colorKeyboard(logoId: string) {
+  const kb = new InlineKeyboard();
+  const presets = PALETTES.filter((p) => p.id !== 'custom');
+  presets.forEach((p, i) => {
+    kb.text(`${p.emoji} ${p.uz}`, `clr:p:${logoId}:${p.id}`);
+    if (i % 3 === 2) kb.row();
+  });
+  if (presets.length % 3) kb.row();
+  kb.text('🔄 Ranglarni almashtirish', `clr:s:${logoId}`)
+    .row()
+    .text('🌈 Gradient', `clr:g:${logoId}:gradient`)
+    .text('▪️ Bir rang', `clr:g:${logoId}:solid`)
+    .text('◐ Ikki rang', `clr:g:${logoId}:duo`)
+    .row()
+    .text('✏️ O‘z rangimni yozaman (HEX)', `clr:c:${logoId}`)
+    .row()
+    .text('✅ Tayyor', `clr:b:${logoId}`);
+  return kb;
+}
+
+/** Rang o‘zgarishini qo‘llaydi va o‘sha xabardagi rasmni yangisi bilan almashtiradi. */
+async function applyRecolor(ctx: Context, logoId: string, change: RecolorChange) {
+  const updated = await recolorLogo(logoId, change);
+  if (!updated) {
+    await ctx.reply('❌ Rangni o‘zgartirib bo‘lmadi (logotip topilmadi yoki rang noto‘g‘ri).');
+    return;
+  }
+  const preview = await buildChatPreviewPhoto(updated.svgData);
+  const media = InputMediaBuilder.photo(new InputFile(preview, 'preview.png'), {
+    caption: logoCaption(updated, '🎨 Yangi rang:') + `\n\n<i>Yana boshqa rang tanlang yoki “✅ Tayyor” ni bosing.</i>`,
+    parse_mode: 'HTML',
+  });
+  try {
+    await ctx.editMessageMedia(media, { reply_markup: colorKeyboard(updated.id) });
+  } catch {
+    await ctx.replyWithPhoto(new InputFile(preview, 'preview.png'), {
+      caption: logoCaption(updated, '🎨 Yangi rang:'),
+      parse_mode: 'HTML',
+      reply_markup: colorKeyboard(updated.id),
+    });
+  }
+}
+
+bot.callbackQuery(/^clr:m:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Rangni tanlang 🎨');
+  try {
+    await ctx.editMessageReplyMarkup({ reply_markup: colorKeyboard(ctx.match[1]) });
+  } catch {
+    await ctx.reply('🎨 Yangi rangni tanlang:', { reply_markup: colorKeyboard(ctx.match[1]) });
+  }
+});
+
+bot.callbackQuery(/^clr:p:(.+):([a-z]+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Rang o‘zgartirilmoqda...');
+  await applyRecolor(ctx, ctx.match[1], { type: 'palette', paletteId: ctx.match[2] });
+});
+
+bot.callbackQuery(/^clr:s:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Ranglar almashtirilmoqda...');
+  await applyRecolor(ctx, ctx.match[1], { type: 'swap' });
+});
+
+bot.callbackQuery(/^clr:g:(.+):(gradient|solid|duo)$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Uslub o‘zgartirilmoqda...');
+  await applyRecolor(ctx, ctx.match[1], { type: 'mode', colorMode: ctx.match[2] as 'gradient' | 'solid' | 'duo' });
+});
+
+bot.callbackQuery(/^clr:c:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const s = getSession(ctx.from.id);
+  s.step = 'await_recolor_hex';
+  recolorTarget.set(ctx.from.id, ctx.match[1]);
+  await ctx.reply(
+    `✏️ <b>O‘z ranglaringizni yozing</b>\n\nAsosiy va qo‘shimcha HEX rang kodini bo‘sh joy bilan yuboring.\n` +
+      `Masalan: <code>#e11d48 #f59e0b</code>\n\n💡 Rang kodini tanlash uchun: <i>Google’da “color picker” deb yozing.</i>`,
+    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('❌ Bekor qilish', `clr:x`) },
+  );
+});
+
+bot.callbackQuery('clr:x', async (ctx) => {
+  await ctx.answerCallbackQuery('Bekor qilindi');
+  getSession(ctx.from.id).step = 'idle';
+  recolorTarget.delete(ctx.from.id);
+});
+
+bot.callbackQuery(/^clr:b:(.+)$/, async (ctx) => {
+  const logo = await prisma.logo.findUnique({ where: { id: ctx.match[1] }, include: { template: true } });
+  await ctx.answerCallbackQuery(logo ? '✅ Saqlandi — “Mening logotiplarim”da bor' : 'Logotip topilmadi');
+  if (!logo) return;
+  try {
+    await ctx.editMessageCaption({
+      caption: logoCaption(logo, '✅') + `\n\n💡 <i>Yuklab olish yoki stiker yasash uchun pastdagi tugmalarni bosing:</i>`,
+      parse_mode: 'HTML',
+      reply_markup: logoActionKeyboard(logo.id, logo.isFavorite),
+    });
+  } catch {
+    await ctx.editMessageReplyMarkup({ reply_markup: logoActionKeyboard(logo.id, logo.isFavorite) }).catch(() => undefined);
   }
 });
 
@@ -1121,6 +1312,31 @@ bot.on('message:text', async (ctx) => {
         `Shior: <i>${escapeHtml(s.description)}</i>`,
       { parse_mode: 'HTML', reply_markup: categoryKeyboard(0) },
     );
+    return;
+  }
+
+  if (s.step === 'await_recolor_hex') {
+    const logoId = recolorTarget.get(ctx.from.id);
+    const parts = text.split(/[\s,;]+/).filter(Boolean).map((x) => (x.startsWith('#') ? x : `#${x}`));
+    const c1 = parts[0] || '';
+    const c2 = parts[1] || c1;
+    if (!logoId || !HEX_RE.test(c1) || !HEX_RE.test(c2)) {
+      await ctx.reply('⚠️ Rang kodi noto‘g‘ri. 6 xonali HEX kod yuboring, masalan: <code>#e11d48 #f59e0b</code>', { parse_mode: 'HTML' });
+      return;
+    }
+    s.step = 'idle';
+    recolorTarget.delete(ctx.from.id);
+    const updated = await recolorLogo(logoId, { type: 'custom', primary: c1, secondary: c2 });
+    if (!updated) {
+      await ctx.reply('❌ Logotip topilmadi.');
+      return;
+    }
+    const preview = await buildChatPreviewPhoto(updated.svgData);
+    await ctx.replyWithPhoto(new InputFile(preview, 'preview.png'), {
+      caption: logoCaption(updated, '🎨 Yangi rang:') + `\n\n<i>Yana boshqa rang tanlang yoki “✅ Tayyor” ni bosing.</i>`,
+      parse_mode: 'HTML',
+      reply_markup: colorKeyboard(updated.id),
+    });
     return;
   }
 

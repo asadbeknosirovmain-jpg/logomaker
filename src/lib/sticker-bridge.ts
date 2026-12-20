@@ -11,11 +11,34 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { getStorageRoot } from './export';
+import { renderStickerArt } from './engine';
+import { getStorageRoot, type StoredLogoPayload } from './export';
 import { prisma } from './prisma';
 import { renderCustomEmojiWebp, renderStickerWebp, type StickerBorder } from './sticker';
 
-export type StickerKind = 'sticker' | 'emoji';
+/** sticker — to‘liq logotip; icon — faqat belgi; badge — dumaloq brend badge; emoji — 100×100 belgi */
+export type StickerKind = 'sticker' | 'icon' | 'badge' | 'emoji';
+
+export function parseStickerKind(v: string | null | undefined): StickerKind {
+  if (v === 'icon' || v === 'i') return 'icon';
+  if (v === 'badge' || v === 'b') return 'badge';
+  if (v === 'emoji' || v === 'e') return 'emoji';
+  return 'sticker';
+}
+
+/** Logo yozuvidan stiker uchun manba SVG ni oladi (icon/badge — qayta render, aks holda asl logo). */
+function stickerSourceSvg(logo: { params: string; svgData: string }, kind: StickerKind): string {
+  if (kind === 'sticker') return logo.svgData;
+  try {
+    const parsed = JSON.parse(logo.params) as StoredLogoPayload;
+    if (parsed?.input && parsed?.variant) {
+      return renderStickerArt(parsed.input, parsed.variant, kind === 'badge' ? 'badge' : 'icon');
+    }
+  } catch {
+    /* eski yozuv — asl logodan foydalanamiz */
+  }
+  return logo.svgData;
+}
 
 export function parseBorder(v: string | null | undefined): StickerBorder {
   if (v === 'white' || v === 'w') return 'white';
@@ -30,8 +53,8 @@ export async function getLogoStickerAsset(logoId: string, kind: StickerKind, bor
 
   const dir = path.join(getStorageRoot(), 'stickers');
   await fs.mkdir(dir, { recursive: true });
-  const suffix = kind === 'emoji' ? 'emoji-100' : `sticker-512-${border}`;
-  const file = path.join(dir, `${logo.id}-${suffix}.webp`);
+  const suffix = kind === 'emoji' ? 'emoji-100' : `${kind}-512-${border}`;
+  const file = path.join(dir, `${logo.id}-${suffix}-v2.webp`);
 
   try {
     const cached = await fs.readFile(file);
@@ -40,10 +63,11 @@ export async function getLogoStickerAsset(logoId: string, kind: StickerKind, bor
     /* kesh yo‘q */
   }
 
+  const source = stickerSourceSvg(logo, kind);
   const buffer =
     kind === 'emoji'
-      ? await renderCustomEmojiWebp(logo.svgData)
-      : await renderStickerWebp(logo.svgData, { border, neonColor: logo.primaryColor });
+      ? await renderCustomEmojiWebp(source)
+      : await renderStickerWebp(source, { border, neonColor: logo.primaryColor });
   await fs.writeFile(file, buffer);
   return { logo, buffer };
 }
