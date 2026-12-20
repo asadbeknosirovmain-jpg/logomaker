@@ -85,6 +85,12 @@ export async function recordStarsPayment(params: {
   return grantPremium(params.userId, params.days);
 }
 
+/** Premium funksiyalarga kirish huquqi: admin (bot egasi) doim, boshqalar — faol Premium bo‘lsa. */
+export function hasPremiumAccess(user: (PremiumFields & { telegramId?: string | null }) | null | undefined): boolean {
+  if (!user) return false;
+  return isAdmin(user.telegramId ?? undefined) || isPremiumActive(user);
+}
+
 export function formatDateUz(d: Date): string {
   const dd = String(d.getDate()).padStart(2, '0');
   const mm = String(d.getMonth() + 1).padStart(2, '0');

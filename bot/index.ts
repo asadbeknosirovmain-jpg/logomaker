@@ -23,6 +23,7 @@ import {
   formatDateUz,
   grantPremium,
   isAdmin,
+  hasPremiumAccess,
   isPremiumActive,
   PREMIUM_DAYS,
   PREMIUM_PAYLOAD_PREFIX,
@@ -405,7 +406,8 @@ bot.command('link', async (ctx) => {
 });
 
 // ───────────────────────────── PREMIUM ─────────────────────────────
-function premiumStatusText(user: { isPremium: boolean; premiumUntil: Date | null }) {
+function premiumStatusText(user: { isPremium: boolean; premiumUntil: Date | null; telegramId?: string | null }) {
+  if (isAdmin(user.telegramId ?? undefined)) return '👑 Holat: <b>Admin</b> — barcha Premium funksiyalar siz uchun bepul';
   if (!isPremiumActive(user)) return '🔓 Holat: <b>Bepul</b> tarif';
   return user.premiumUntil
     ? `💎 Holat: <b>Premium</b> — <b>${formatDateUz(user.premiumUntil)}</b> gacha faol`
@@ -449,7 +451,7 @@ async function sendPremiumInvoice(ctx: Context) {
 /** Premium bo‘lmasa — ogohlantirib, Premium bo‘limiga yo‘naltiradi. */
 async function requirePremium(ctx: Context): Promise<boolean> {
   const user = await ensureDbUser(ctx);
-  if (isPremiumActive(user)) return true;
+  if (hasPremiumAccess(user)) return true;
   await ctx.reply(
     `🔒 <b>Bu funksiya faqat Premium foydalanuvchilar uchun.</b>\n\n` +
       `Sticker Pack va Custom Emoji yaratish uchun Premiumga o‘ting — atigi <b>${PREMIUM_PRICE_STARS} ⭐</b>.`,
