@@ -127,6 +127,34 @@ function paletteButtonStyle(id: string): 'danger' | 'success' | 'primary' | unde
   return undefined;
 }
 
+type ButtonStyle = 'danger' | 'success' | 'primary';
+
+/**
+ * Rang berilmagan har bir inline tugmaga avtomatik rang qo‘yadi — botdagi BARCHA tugmalar rangli bo‘ladi.
+ * 🔴 qizil — bekor qilish, Premium, sevimli; 🟢 yashil — yaratish, yuklab olish, sotib olish, tasdiqlash,
+ * havolalar va oldinga yurish; 🔵 ko‘k — qolgan barcha bo‘lim va navigatsiya tugmalari.
+ */
+function autoButtonStyle(btn: { text?: string; callback_data?: string; url?: string }): ButtonStyle {
+  const t = btn.text || '';
+  const d = btn.callback_data || '';
+  if (/❌|❤️/.test(t) || d === 'prem:info' || d === 'clr:x') return 'danger';
+  if (
+    btn.url ||
+    /^(menu:create|gen:|dl:|prem:buy|clr:b:|desc:skip|stk:p:|stk:d:)/.test(d) ||
+    /Keyingi|✅|⏭/.test(t)
+  ) {
+    return 'success';
+  }
+  return 'primary';
+}
+
+function colorizeInlineKeyboard(markup: unknown) {
+  const rows = (markup as { inline_keyboard?: { style?: ButtonStyle; text?: string; callback_data?: string; url?: string }[][] } | undefined)
+    ?.inline_keyboard;
+  if (!Array.isArray(rows)) return;
+  for (const row of rows) for (const btn of row) if (btn && !btn.style) btn.style = autoButtonStyle(btn);
+}
+
 function mainMenuKeyboard() {
   // Barcha menyu tugmalari rangli: yashil — asosiy amallar, ko‘k — bo‘limlar, qizil — Premium
   const kb = new InlineKeyboard()
@@ -359,6 +387,7 @@ bot.api.config.use((prev, method, payload, signal) => {
   if ((method === 'sendMessage' || method === 'editMessageText') && payload && !('link_preview_options' in payload)) {
     Object.assign(payload, { link_preview_options: { is_disabled: true } });
   }
+  colorizeInlineKeyboard((payload as { reply_markup?: unknown } | undefined)?.reply_markup);
   return prev(method, payload, signal);
 });
 
@@ -575,11 +604,11 @@ function stickerMenuKeyboard(logoId: string, border: StickerBorder) {
   const mark = (x: StickerBorder) => (x === border ? '✅ ' : '');
   const kb = new InlineKeyboard()
     .text(`${mark('white')}⚪ Oq kontur`, `stk:s:${logoId}:w`)
-    .style(border === 'white' ? 'primary' : undefined)
+    .style(border === 'white' ? 'success' : 'primary')
     .text(`${mark('neon')}💠 Neon 💎`, `stk:s:${logoId}:g`)
-    .style(border === 'neon' ? 'primary' : undefined)
+    .style(border === 'neon' ? 'success' : 'primary')
     .text(`${mark('none')}▫️ Kontursiz`, `stk:s:${logoId}:n`)
-    .style(border === 'none' ? 'primary' : undefined)
+    .style(border === 'none' ? 'success' : 'primary')
     .row()
     .text('📦 Hammasini paketimga qo‘shish 💎', `stk:p:${logoId}:a:${b}`)
     .success()
